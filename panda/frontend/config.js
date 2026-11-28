@@ -116,6 +116,82 @@
     } catch (_) {}
   }
 
+  function escapeBlockedHtml(str) {
+    return String(str ?? '').replace(/[&<>"']/g, s => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[s]));
+  }
+
+  window.pandaShowAccountBlockedModal = function (motivo, redirectOnClose) {
+    const cleanReason = String(motivo || '').trim() || 'Actividad inorgánica / sospechosa';
+    let existing = document.getElementById('pandaAccountBlockedModal');
+    if (existing) existing.remove();
+
+    const modal = document.createElement('div');
+    modal.id = 'pandaAccountBlockedModal';
+    modal.style.cssText = `
+      position: fixed; inset: 0; z-index: 9999999;
+      background: rgba(5, 8, 16, 0.92); backdrop-filter: blur(10px);
+      display: flex; align-items: center; justify-content: center;
+      padding: 1rem;
+    `;
+    modal.innerHTML = `
+      <div style="background: linear-gradient(135deg, #1b111a 0%, #0e1320 100%); border: 1px solid rgba(239, 68, 68, 0.55); box-shadow: 0 25px 60px rgba(0,0,0,0.9), 0 0 40px rgba(239, 68, 68, 0.22); border-radius: 16px; padding: 2rem 1.75rem; max-width: 450px; width: 100%; text-align: center; color: #fff; font-family: system-ui, -apple-system, sans-serif;">
+        <div style="width: 68px; height: 68px; margin: 0 auto 1rem; border-radius: 50%; background: rgba(239, 68, 68, 0.16); border: 2px solid #ef4444; display: flex; align-items: center; justify-content: center; font-size: 2.2rem;">
+          🚫
+        </div>
+        <h3 style="font-size: 1.4rem; font-weight: 900; margin: 0 0 0.55rem; color: #fca5a5;">
+          Cuenta Suspendida
+        </h3>
+        <p style="font-size: 0.88rem; color: #cbd5e1; line-height: 1.5; margin: 0 0 1.25rem;">
+          Esta cuenta ha sido bloqueada temporalmente por seguridad ante actividad inorgánica o sospechosa.
+        </p>
+        <div style="background: rgba(239, 68, 68, 0.08); border: 1px solid rgba(239, 68, 68, 0.35); border-radius: 10px; padding: 0.85rem 1rem; margin-bottom: 1.45rem; text-align: left;">
+          <div style="font-size: 0.7rem; color: #fca5a5; text-transform: uppercase; font-weight: 800; letter-spacing: 0.05em; margin-bottom: 4px;">Motivo registrado</div>
+          <div id="pandaBlockedReasonText" style="font-size: 0.88rem; font-weight: 700; color: #fff; word-break: break-word;">${escapeBlockedHtml(cleanReason)}</div>
+        </div>
+        <button id="btnPandaBlockedOk" type="button" style="width: 100%; padding: 0.85rem; background: linear-gradient(135deg, #ef4444, #dc2626); border: none; border-radius: 8px; color: #fff; font-weight: 900; cursor: pointer; font-size: 0.92rem;">
+          Entendido
+        </button>
+      </div>
+    `;
+    document.body.appendChild(modal);
+
+    const okBtn = modal.querySelector('#btnPandaBlockedOk');
+    const closeAction = function () {
+      modal.remove();
+      if (redirectOnClose) {
+        const portalHref = window.location.pathname.includes('/juegos/') ? '../../portal_directo.html' : '/portal';
+        window.location.href = portalHref;
+      }
+    };
+    if (okBtn) okBtn.onclick = closeAction;
+  };
+
+  window.pandaHandleAccountBlocked = function (motivo) {
+    const cleanReason = String(motivo || '').trim() || 'Actividad inorgánica / sospechosa';
+    try { rawRemoveItem.call(localStorage, TOKEN_KEY); } catch (_) {}
+    try { rawRemoveItem.call(localStorage, DIRTY_KEY); } catch (_) {}
+    try {
+      const cur = readSessionSafe();
+      if (cur && typeof cur === 'object') {
+        cur.isLoggedIn = false;
+        delete cur.token;
+        cur.esta_bloqueado = true;
+        cur.motivo_bloqueo = cleanReason;
+        window.__PANDA_APPLYING_BACKEND_SYNC__ = true;
+        try {
+          rawSetItem.call(localStorage, SESSION_KEY, JSON.stringify(cur));
+        } finally {
+          window.__PANDA_APPLYING_BACKEND_SYNC__ = false;
+        }
+      }
+    } catch (_) {}
+    lastTracked = null;
+    try {
+      window.dispatchEvent(new CustomEvent('panda:account-blocked', { detail: { motivo: cleanReason } }));
+    } catch (_) {}
+    window.pandaShowAccountBlockedModal(cleanReason, true);
+  };
+
   let lastTracked = (() => {
     const s = readSessionSafe();
     return s && s.username
@@ -176,6 +252,10 @@
         const data = await res.json().catch(() => null);
         if (res.status === 403) {
           try { rawRemoveItem.call(localStorage, DIRTY_KEY); } catch (_) {}
+          if (data && (data.blocked === true || data.code === 'ACCOUNT_BLOCKED')) {
+            window.pandaHandleAccountBlocked(data.motivo_bloqueo || data.error);
+            return data;
+          }
           applyAuthoritativeBalanceCorrection(data);
           return data;
         }
@@ -243,6 +323,10 @@
       });
       if (!res.ok) return null;
       const data = await res.json();
+      if (data && data.esta_bloqueado === true) {
+        window.pandaHandleAccountBlocked(data.motivo_bloqueo);
+        return null;
+      }
       if (data && typeof data.balance_diamantes === 'number') {
         if (data.username && String(data.username).trim()) {
           s.username = String(data.username).trim();

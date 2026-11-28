@@ -153,6 +153,9 @@ type User struct {
 	WeeklyWageredDiamantes int64      `json:"weekly_wagered_diamantes"`
 	ActiveBetPool          int64      `json:"-"`
 	LastBetAt              *time.Time `json:"-"`
+	EstaBloqueado          bool       `json:"esta_bloqueado"`
+	MotivoBloqueo          string     `json:"motivo_bloqueo,omitempty"`
+	BloqueadoAt            *time.Time `json:"bloqueado_at,omitempty"`
 	CreatedAt              time.Time  `json:"created_at"`
 }
 
@@ -260,6 +263,9 @@ func initDatabase() {
 		`ALTER TABLE wallets ADD COLUMN IF NOT EXISTS weekly_wagered_diamantes BIGINT NOT NULL DEFAULT 0`,
 		`ALTER TABLE users ADD COLUMN IF NOT EXISTS ultima_ruleta_girada_at TIMESTAMPTZ NULL`,
 		`ALTER TABLE users ADD COLUMN IF NOT EXISTS ultimo_bono_semanal_at TIMESTAMPTZ NULL`,
+		`ALTER TABLE users ADD COLUMN IF NOT EXISTS esta_bloqueado BOOLEAN NOT NULL DEFAULT FALSE`,
+		`ALTER TABLE users ADD COLUMN IF NOT EXISTS motivo_bloqueo TEXT DEFAULT ''`,
+		`ALTER TABLE users ADD COLUMN IF NOT EXISTS bloqueado_at TIMESTAMPTZ NULL`,
 		`CREATE TABLE IF NOT EXISTS balance_audit_logs (
 			id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
 			user_id UUID NULL REFERENCES users(id) ON DELETE SET NULL,
@@ -455,6 +461,76 @@ func logBalanceAudit(userID, username, action string, delta, before, after int64
 	store.mu.Unlock()
 }
 
+const defaultBlockReason = "Actividad inorgánica / sospechosa"
+
+func sanitizeBlockReason(raw string) string {
+	clean := strings.TrimSpace(raw)
+	if clean == "" || clean == "<nil>" {
+		return defaultBlockReason
+	}
+	return clean
+}
+
+func checkUserBlocked(userID, username string) (bool, string) {
+	cleanID := strings.TrimSpace(userID)
+	cleanUser := strings.TrimSpace(username)
+	if cleanID == "" && cleanUser == "" {
+		return false, ""
+	}
+	if neon != nil {
+		row, err := neon.QueryRow(`
+			SELECT COALESCE(esta_bloqueado, false) as esta_bloqueado,
+			       COALESCE(motivo_bloqueo, '') as motivo_bloqueo
+			FROM users
+			WHERE ($1::text != '' AND id::text = $1)
+			   OR ($2::text != '' AND (LOWER(TRIM(username)) = LOWER(TRIM($2)) OR LOWER(TRIM(COALESCE(email, ''))) = LOWER(TRIM($2))))
+			ORDER BY ($1::text != '' AND id::text = $1) DESC
+			LIMIT 1
+		`, cleanID, cleanUser)
+		if err != nil || row == nil {
+			return false, ""
+		}
+		blocked := false
+		if v, ok := row["esta_bloqueado"].(bool); ok {
+			blocked = v
+		} else if strings.EqualFold(strings.TrimSpace(fmt.Sprintf("%v", row["esta_bloqueado"])), "true") {
+			blocked = true
+		}
+		if !blocked {
+			return false, ""
+		}
+		motivo := ""
+		if row["motivo_bloqueo"] != nil {
+			motivo = fmt.Sprintf("%v", row["motivo_bloqueo"])
+		}
+		return true, sanitizeBlockReason(motivo)
+	}
+
+	lowerKey := strings.ToLower(cleanUser)
+	store.mu.RLock()
+	defer store.mu.RUnlock()
+	for _, u := range store.users {
+		if (cleanID != "" && u.ID == cleanID) ||
+			(lowerKey != "" && (strings.ToLower(strings.TrimSpace(u.Username)) == lowerKey || strings.ToLower(strings.TrimSpace(u.Email)) == lowerKey)) {
+			if u.EstaBloqueado {
+				return true, sanitizeBlockReason(u.MotivoBloqueo)
+			}
+			return false, ""
+		}
+	}
+	return false, ""
+}
+
+func writeAccountBlocked(w http.ResponseWriter, motivo string) {
+	clean := sanitizeBlockReason(motivo)
+	writeJSON(w, http.StatusForbidden, map[string]any{
+		"error":          "Cuenta bloqueada por seguridad. Motivo: " + clean,
+		"code":           "ACCOUNT_BLOCKED",
+		"blocked":        true,
+		"motivo_bloqueo": clean,
+	})
+}
+
 func requireUserSession(w http.ResponseWriter, r *http.Request, requestedUsername string) (*SessionClaims, bool) {
 	token := extractBearerToken(r)
 	if token == "" {
@@ -483,6 +559,11 @@ func requireUserSession(w http.ResponseWriter, r *http.Request, requestedUsernam
 		writeJSON(w, http.StatusForbidden, map[string]string{
 			"error": "El token de sesión no coincide con el usuario solicitado",
 		})
+		return nil, false
+	}
+	if blocked, motivo := checkUserBlocked(claims.UID, claims.Username); blocked {
+		logBalanceAudit(claims.UID, claims.Username, "BLOCKED_SUSPENDED", 0, 0, 0, getClientIP(r), "Solicitud rechazada en "+r.URL.Path+" (cuenta bloqueada: "+motivo+")")
+		writeAccountBlocked(w, motivo)
 		return nil, false
 	}
 	return claims, true
@@ -823,6 +904,9 @@ func handleLogin(w http.ResponseWriter, r *http.Request) {
 			       COALESCE(w.giros_gratis, 0)::int as giros_gratis,
 			       u.ultimo_cofre_abierto_at, u.ultima_ruleta_girada_at, u.ultimo_bono_semanal_at,
 			       COALESCE(w.weekly_wagered_diamantes, 0)::bigint as weekly_wagered_diamantes,
+			       COALESCE(u.esta_bloqueado, false) as esta_bloqueado,
+			       COALESCE(u.motivo_bloqueo, '') as motivo_bloqueo,
+			       u.bloqueado_at,
 			       u.created_at,
 			       COALESCE(u.primer_deposito_realizado, false) as primer_deposito_realizado,
 			       EXISTS (
@@ -860,6 +944,12 @@ func handleLogin(w http.ResponseWriter, r *http.Request) {
 		}
 
 		user := parseUserFromRow(matchedRow)
+		if user.EstaBloqueado {
+			motivo := sanitizeBlockReason(user.MotivoBloqueo)
+			logBalanceAudit(user.ID, user.Username, "BLOCKED_LOGIN", 0, user.BalanceDiamantes, user.BalanceDiamantes, getClientIP(r), "Intento de login en cuenta bloqueada: "+motivo)
+			writeAccountBlocked(w, motivo)
+			return
+		}
 
 		writeJSON(w, http.StatusOK, map[string]any{
 			"message": "Inicio de sesión exitoso",
@@ -890,6 +980,13 @@ func handleLogin(w http.ResponseWriter, r *http.Request) {
 
 	if hashPassword(req.Password) != user.PasswordHash {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "Contraseña incorrecta"})
+		return
+	}
+
+	if user.EstaBloqueado {
+		motivo := sanitizeBlockReason(user.MotivoBloqueo)
+		logBalanceAudit(user.ID, user.Username, "BLOCKED_LOGIN", 0, user.BalanceDiamantes, user.BalanceDiamantes, getClientIP(r), "Intento de login en cuenta bloqueada: "+motivo)
+		writeAccountBlocked(w, motivo)
 		return
 	}
 
@@ -998,6 +1095,18 @@ func parseUserFromRow(row map[string]any) *User {
 		tieneRecarga = v
 	}
 
+	estaBloqueado := false
+	if v, ok := row["esta_bloqueado"].(bool); ok {
+		estaBloqueado = v
+	}
+	motivoBloqueo := ""
+	if row["motivo_bloqueo"] != nil {
+		rawM := strings.TrimSpace(fmt.Sprintf("%v", row["motivo_bloqueo"]))
+		if rawM != "" && rawM != "<nil>" {
+			motivoBloqueo = rawM
+		}
+	}
+
 	return &User{
 		ID:                      fmt.Sprintf("%v", row["id"]),
 		Username:                fmt.Sprintf("%v", row["username"]),
@@ -1015,6 +1124,9 @@ func parseUserFromRow(row map[string]any) *User {
 		UltimaRuletaGiradaAt:    parseNeonTime(row["ultima_ruleta_girada_at"]),
 		UltimoBonoSemanalAt:     parseNeonTime(row["ultimo_bono_semanal_at"]),
 		WeeklyWageredDiamantes:  parseNumber(row["weekly_wagered_diamantes"]),
+		EstaBloqueado:           estaBloqueado,
+		MotivoBloqueo:           motivoBloqueo,
+		BloqueadoAt:             parseNeonTime(row["bloqueado_at"]),
 		CreatedAt:               time.Now(),
 	}
 }
@@ -1046,6 +1158,9 @@ func handleProfile(w http.ResponseWriter, r *http.Request) {
 			       COALESCE(w.giros_gratis, 0)::int as giros_gratis,
 			       u.ultimo_cofre_abierto_at, u.ultima_ruleta_girada_at, u.ultimo_bono_semanal_at,
 			       COALESCE(w.weekly_wagered_diamantes, 0)::bigint as weekly_wagered_diamantes,
+			       COALESCE(u.esta_bloqueado, false) as esta_bloqueado,
+			       COALESCE(u.motivo_bloqueo, '') as motivo_bloqueo,
+			       u.bloqueado_at,
 			       u.created_at,
 			       COALESCE(u.primer_deposito_realizado, false) as primer_deposito_realizado,
 			       EXISTS (
@@ -1674,6 +1789,12 @@ func handleDeposit(w http.ResponseWriter, r *http.Request) {
 	}
 
 	key := strings.ToLower(strings.TrimSpace(req.Username))
+
+	if blocked, motivo := checkUserBlocked("", req.Username); blocked {
+		logBalanceAudit("", req.Username, "BLOCKED_SUSPENDED", 0, 0, 0, getClientIP(r), "Intento de depósito en cuenta bloqueada: "+motivo)
+		writeAccountBlocked(w, motivo)
+		return
+	}
 
 	if req.MontoUSDT < 10 {
 		writeJSON(w, http.StatusBadRequest, map[string]string{
@@ -3181,18 +3302,23 @@ func handleAdminStats(w http.ResponseWriter, r *http.Request) {
 	if neon == nil {
 		store.mu.RLock()
 		var totalDiam int64
+		var blockedUsers int
 		for _, u := range store.users {
 			totalDiam += u.BalanceDiamantes
+			if u.EstaBloqueado {
+				blockedUsers++
+			}
 		}
 		totalUsers := len(store.users)
 		store.mu.RUnlock()
 		writeJSON(w, http.StatusOK, map[string]any{
-			"total_users": totalUsers, "total_diamantes": totalDiam, "pending_depositos": 0, "pending_retiros": 0, "active_address": "TYDnyP8p2nQoD9jA5kU8v9L9w5b3x7K2zM",
+			"total_users": totalUsers, "total_diamantes": totalDiam, "pending_depositos": 0, "pending_retiros": 0, "blocked_users": blockedUsers, "active_address": "TYDnyP8p2nQoD9jA5kU8v9L9w5b3x7K2zM",
 		})
 		return
 	}
 
 	uRow, _ := neon.QueryRow("SELECT COUNT(*) as count FROM users")
+	bRow, _ := neon.QueryRow("SELECT COUNT(*) as count FROM users WHERE COALESCE(esta_bloqueado, false) = TRUE")
 	wRow, _ := neon.QueryRow("SELECT COALESCE(SUM(balance_diamantes), 0) as total FROM wallets")
 	dRow, _ := neon.QueryRow("SELECT COUNT(*) as count FROM depositos WHERE estado = 'PENDIENTE'")
 	rRow, _ := neon.QueryRow("SELECT COUNT(*) as count FROM retiros WHERE estado IN ('EN_ESPERA', 'PENDIENTE', 'SOLICITADO', 'PROCESANDO')")
@@ -3208,6 +3334,7 @@ func handleAdminStats(w http.ResponseWriter, r *http.Request) {
 		"total_diamantes":   parseNumber(wRow["total"]),
 		"pending_depositos": parseNumber(dRow["count"]),
 		"pending_retiros":   parseNumber(rRow["count"]),
+		"blocked_users":     parseNumber(bRow["count"]),
 		"active_address":    activeAddr,
 	})
 }
@@ -3346,13 +3473,16 @@ func handleAdminGetUsers(w http.ResponseWriter, r *http.Request) {
 	query := `
 		SELECT u.id::text, u.username, COALESCE(u.email, '') as email, COALESCE(u.phone, '') as phone,
 		       u.vip_level, u.vip_xp, u.cuenta_verificada,
+		       COALESCE(u.esta_bloqueado, false) as esta_bloqueado,
+		       COALESCE(u.motivo_bloqueo, '') as motivo_bloqueo,
+		       u.bloqueado_at,
 		       COALESCE(w.balance_diamantes, 0) as balance_diamantes,
 		       COALESCE(w.balance_bono_diamantes, 0) as balance_bono_diamantes,
 		       u.created_at
 		FROM users u
 		LEFT JOIN wallets w ON u.id = w.user_id
 		ORDER BY u.created_at DESC
-		LIMIT 100
+		LIMIT 250
 	`
 	rows, err := neon.Query(query)
 	if err != nil {
@@ -3444,6 +3574,152 @@ func handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 		fmt.Sprintf("vip=%s verif=%v", req.VIPLevel, req.CuentaVerificada))
 
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "Usuario y saldo actualizados exitosamente"})
+}
+
+type AdminBlockUserReq struct {
+	UserID   string `json:"user_id"`
+	Username string `json:"username,omitempty"`
+	Bloquear bool   `json:"bloquear"`
+	Motivo   string `json:"motivo,omitempty"`
+}
+
+func handleAdminBlockUser(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodOptions {
+		enableCORS(w)
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "Método no permitido", http.StatusMethodNotAllowed)
+		return
+	}
+	var req AdminBlockUserReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Formato JSON inválido"})
+		return
+	}
+	cleanID := strings.TrimSpace(req.UserID)
+	cleanUser := strings.TrimSpace(req.Username)
+	if cleanID == "" && cleanUser == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Se requiere user_id o username"})
+		return
+	}
+	motivo := ""
+	if req.Bloquear {
+		motivo = sanitizeBlockReason(req.Motivo)
+		runes := []rune(motivo)
+		if len(runes) > 300 {
+			motivo = string(runes[:300])
+		}
+	}
+	ip := getClientIP(r)
+
+	if neon == nil {
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		var target *User
+		for _, u := range store.users {
+			if cleanID != "" && u.ID == cleanID {
+				target = u
+				break
+			}
+			if target == nil && cleanUser != "" && strings.EqualFold(strings.TrimSpace(u.Username), cleanUser) {
+				target = u
+			}
+		}
+		if target == nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "Usuario no encontrado"})
+			return
+		}
+		now := time.Now()
+		target.EstaBloqueado = req.Bloquear
+		if req.Bloquear {
+			target.MotivoBloqueo = motivo
+			target.BloqueadoAt = &now
+			appendMemAuditLocked(target.ID, target.Username, "ADMIN_BLOCK_USER", 0, target.BalanceDiamantes, target.BalanceDiamantes, ip,
+				"Cuenta bloqueada: "+motivo)
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":             true,
+				"user_id":        target.ID,
+				"username":       target.Username,
+				"esta_bloqueado": true,
+				"motivo_bloqueo": motivo,
+				"message":        "Usuario bloqueado correctamente",
+			})
+			return
+		}
+		target.MotivoBloqueo = ""
+		target.BloqueadoAt = nil
+		appendMemAuditLocked(target.ID, target.Username, "ADMIN_UNBLOCK_USER", 0, target.BalanceDiamantes, target.BalanceDiamantes, ip,
+			"Cuenta desbloqueada por administrador")
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":             true,
+			"user_id":        target.ID,
+			"username":       target.Username,
+			"esta_bloqueado": false,
+			"motivo_bloqueo": "",
+			"message":        "Usuario desbloqueado correctamente",
+		})
+		return
+	}
+
+	row, err := neon.QueryRow(`
+		SELECT u.id::text, u.username, COALESCE(w.balance_diamantes, 0)::bigint as balance_diamantes
+		FROM users u
+		LEFT JOIN wallets w ON u.id = w.user_id
+		WHERE ($1::text != '' AND u.id::text = $1)
+		   OR ($2::text != '' AND LOWER(TRIM(u.username)) = LOWER(TRIM($2)))
+		ORDER BY ($1::text != '' AND u.id::text = $1) DESC
+		LIMIT 1
+	`, cleanID, cleanUser)
+	if err != nil || row == nil || row["id"] == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "Usuario no encontrado en Neon"})
+		return
+	}
+
+	targetID := fmt.Sprintf("%v", row["id"])
+	targetUsername := fmt.Sprintf("%v", row["username"])
+	bal := parseNumber(row["balance_diamantes"])
+
+	if req.Bloquear {
+		err = neon.Exec(`
+			UPDATE users
+			SET esta_bloqueado = TRUE, motivo_bloqueo = $1, bloqueado_at = NOW()
+			WHERE id = $2::uuid
+		`, motivo, targetID)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Error bloqueando usuario: " + err.Error()})
+			return
+		}
+		logBalanceAudit(targetID, targetUsername, "ADMIN_BLOCK_USER", 0, bal, bal, ip, "Cuenta bloqueada: "+motivo)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":             true,
+			"user_id":        targetID,
+			"username":       targetUsername,
+			"esta_bloqueado": true,
+			"motivo_bloqueo": motivo,
+			"message":        "Usuario bloqueado correctamente",
+		})
+		return
+	}
+
+	err = neon.Exec(`
+		UPDATE users
+		SET esta_bloqueado = FALSE, motivo_bloqueo = '', bloqueado_at = NULL
+		WHERE id = $1::uuid
+	`, targetID)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Error desbloqueando usuario: " + err.Error()})
+		return
+	}
+	logBalanceAudit(targetID, targetUsername, "ADMIN_UNBLOCK_USER", 0, bal, bal, ip, "Cuenta desbloqueada por administrador")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":             true,
+		"user_id":        targetID,
+		"username":       targetUsername,
+		"esta_bloqueado": false,
+		"motivo_bloqueo": "",
+		"message":        "Usuario desbloqueado correctamente",
+	})
 }
 
 func handleAdminGetAuditLogs(w http.ResponseWriter, r *http.Request) {
@@ -3636,6 +3912,7 @@ func main() {
 	mux.HandleFunc("/api/v1/admin/direcciones/activar", requireAdminAuth(handleAdminSetActiveDireccion))
 	mux.HandleFunc("/api/v1/admin/users", requireAdminAuth(handleAdminGetUsers))
 	mux.HandleFunc("/api/v1/admin/users/editar", requireAdminAuth(handleAdminUpdateUser))
+	mux.HandleFunc("/api/v1/admin/users/bloquear", requireAdminAuth(handleAdminBlockUser))
 	mux.HandleFunc("/api/v1/admin/depositos", requireAdminAuth(handleAdminGetDepositos))
 	mux.HandleFunc("/api/v1/admin/retiros", requireAdminAuth(handleAdminGetRetiros))
 	mux.HandleFunc("/api/v1/admin/retiros/procesar", requireAdminAuth(handleAdminProcessRetiro))

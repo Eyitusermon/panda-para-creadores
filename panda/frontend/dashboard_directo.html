@@ -3435,6 +3435,10 @@
         updateUI();
       }
     });
+    window.addEventListener('panda:account-blocked', () => {
+      userState.isLoggedIn = false;
+      updateUI();
+    });
     window.addEventListener('focus', () => syncBackendProfile());
     window.addEventListener('pageshow', () => syncBackendProfile());
     document.addEventListener('visibilitychange', () => {
@@ -4646,7 +4650,11 @@
         });
         if (!res.ok) {
           const errData = await res.json().catch(() => ({}));
-          showToast('Error de Acceso', errData.error || 'Usuario/correo o contraseña incorrectos.', 'error');
+          if (res.status === 403 && (errData.blocked || errData.code === 'ACCOUNT_BLOCKED') && typeof window.pandaShowAccountBlockedModal === 'function') {
+            window.pandaShowAccountBlockedModal(errData.motivo_bloqueo || errData.error, false);
+          } else {
+            showToast('Error de Acceso', errData.error || 'Usuario/correo o contraseña incorrectos.', 'error');
+          }
           return;
         }
         const data = await res.json().catch(() => null);

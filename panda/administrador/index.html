@@ -181,7 +181,7 @@
     /* STATS STRIP */
     .kpi-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
       gap: 1.2rem;
       margin-bottom: 2rem;
     }
@@ -843,6 +843,11 @@
         <div class="kpi-value" id="kpiPendingWithdrawals" style="color: var(--accent-purple);">-</div>
         <div class="kpi-sub">Por procesar</div>
       </div>
+      <div class="kpi-card">
+        <div class="kpi-title">🚫 Cuentas Bloqueadas</div>
+        <div class="kpi-value" id="kpiBlockedUsers" style="color: var(--accent-red);">-</div>
+        <div class="kpi-sub">Suspendidas por seguridad</div>
+      </div>
     </div>
 
     <!-- PESTAÑAS DE NAVEGACIÓN -->
@@ -974,10 +979,15 @@
         <div class="section-header">
           <div>
             <div class="section-title"><span>👥</span> Gestión de Usuarios y Billeteras</div>
-            <div class="section-desc">Edita saldos en diamantes, estados de verificación y niveles VIP directamente en Neon.</div>
+            <div class="section-desc">Edita saldos en diamantes, verificaciones, niveles VIP o bloquea cuentas sospechosas directamente en Neon.</div>
           </div>
-          <div style="display: flex; gap: 0.6rem;">
-            <input type="text" id="searchUserInput" class="form-control" placeholder="Buscar por usuario o email..." style="width: 250px;" />
+          <div style="display: flex; gap: 0.6rem; flex-wrap: wrap; align-items: center;">
+            <input type="text" id="searchUserInput" class="form-control" placeholder="Buscar por usuario o email..." style="width: 220px;" />
+            <select id="filterUserStatus" class="form-control" style="width: 185px;">
+              <option value="all">Todos los usuarios</option>
+              <option value="active">Solo activos</option>
+              <option value="blocked">🚫 Solo bloqueados</option>
+            </select>
             <button type="button" class="btn-sm-action" onclick="loadUsuarios()">🔄 Recargar</button>
           </div>
         </div>
@@ -992,12 +1002,13 @@
                 <th>Saldo Bono</th>
                 <th>Nivel VIP</th>
                 <th>Verificación</th>
+                <th>Estado</th>
                 <th>Fecha Registro</th>
                 <th>Acciones</th>
               </tr>
             </thead>
             <tbody id="tableUsuariosBody">
-              <tr><td colspan="8" style="text-align: center; color: var(--text-muted); padding: 2rem;">Cargando usuarios...</td></tr>
+              <tr><td colspan="9" style="text-align: center; color: var(--text-muted); padding: 2rem;">Cargando usuarios...</td></tr>
             </tbody>
           </table>
         </div>
@@ -1091,10 +1102,11 @@
                 <th>Saldo (Antes &rarr; Después)</th>
                 <th>IP</th>
                 <th>Detalles</th>
+                <th>Control</th>
               </tr>
             </thead>
             <tbody id="tableAuditoriaBody">
-              <tr><td colspan="7" style="text-align: center; color: var(--text-muted); padding: 2rem;">Cargando registros de auditoría...</td></tr>
+              <tr><td colspan="8" style="text-align: center; color: var(--text-muted); padding: 2rem;">Cargando registros de auditoría...</td></tr>
             </tbody>
           </table>
         </div>
@@ -1145,6 +1157,48 @@
         <div style="display: flex; justify-content: flex-end; gap: 0.8rem;">
           <button type="button" class="btn-action-secondary" onclick="closeUserModal()">Cancelar</button>
           <button type="submit" class="btn-action-primary">Guardar Cambios</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL BLOQUEAR USUARIO -->
+  <div class="modal-backdrop" id="modalBlockUser">
+    <div class="modal-card" style="border-color: rgba(239, 68, 68, 0.45);">
+      <div class="modal-header">
+        <div class="modal-title" style="color: #fca5a5;">🚫 Bloquear Cuenta de Usuario</div>
+        <button type="button" class="btn-modal-close" onclick="closeBlockModal()">&times;</button>
+      </div>
+      <form id="formBlockUser">
+        <input type="hidden" id="blockUserId" />
+        <input type="hidden" id="blockTargetUsername" />
+        <div class="form-group" style="margin-bottom: 1rem;">
+          <label class="form-label">Usuario a Suspender</label>
+          <input type="text" id="blockUsernameDisplay" class="form-control" readonly style="opacity: 0.85; font-weight: 800; color: #fca5a5;" />
+        </div>
+        <div style="background: rgba(239, 68, 68, 0.1); border-left: 3px solid var(--accent-red); border-radius: 6px; padding: 0.7rem 0.85rem; font-size: 0.78rem; color: #fecaca; margin-bottom: 1rem; line-height: 1.45;">
+          Al bloquear la cuenta se cerrará cualquier sesión activa y el usuario no podrá iniciar sesión, apostar, girar ruleta/cofre, depositar ni retirar hasta que sea desbloqueado.
+        </div>
+        <div class="form-group" style="margin-bottom: 0.9rem;">
+          <label class="form-label">Motivo Predefinido</label>
+          <select id="blockReasonPreset" class="form-control">
+            <option value="Actividad inorgánica / sospechosa">Actividad inorgánica / sospechosa</option>
+            <option value="Intento de manipulación de saldo / Exploit">Intento de manipulación de saldo / Exploit</option>
+            <option value="Abuso de bonos / Multicuentas">Abuso de bonos / Multicuentas</option>
+            <option value="Comportamiento automatizado (Bots / Scripts)">Comportamiento automatizado (Bots / Scripts)</option>
+            <option value="Fraude en depósitos o retiros">Fraude en depósitos o retiros</option>
+            <option value="custom">Otro motivo (personalizado)</option>
+          </select>
+        </div>
+        <div class="form-group" style="margin-bottom: 1.35rem;">
+          <label class="form-label">Descripción del Motivo *</label>
+          <textarea id="blockReasonInput" class="form-control" rows="3" maxlength="300" required placeholder="Describe el motivo del bloqueo...">Actividad inorgánica / sospechosa</textarea>
+        </div>
+        <div style="display: flex; justify-content: flex-end; gap: 0.8rem;">
+          <button type="button" class="btn-action-secondary" onclick="closeBlockModal()">Cancelar</button>
+          <button type="submit" id="btnConfirmBlockUser" class="btn-sm-action danger" style="padding: 0.65rem 1.25rem; font-size: 0.88rem; font-weight: 800;">
+            🚫 Confirmar Bloqueo
+          </button>
         </div>
       </form>
     </div>
@@ -1213,6 +1267,7 @@
 
     let globalDirecciones = [];
     let globalUsuarios = [];
+    let globalAuditLogs = [];
 
     function sleepMs(ms) {
       return new Promise(resolve => setTimeout(resolve, ms));
@@ -1327,6 +1382,10 @@
         document.getElementById('kpiTotalDiamonds').textContent = Number(data?.total_diamantes || 0).toLocaleString() + ' 💎';
         document.getElementById('kpiPendingDeposits').textContent = Number(data?.pending_depositos || 0).toLocaleString();
         document.getElementById('kpiPendingWithdrawals').textContent = Number(data?.pending_retiros || 0).toLocaleString();
+        const kpiBlockedEl = document.getElementById('kpiBlockedUsers');
+        if (kpiBlockedEl) {
+          kpiBlockedEl.textContent = Number(data?.blocked_users || 0).toLocaleString();
+        }
 
         if (data?.active_address) {
           document.getElementById('bannerActiveAddress').textContent = data.active_address;
@@ -1460,56 +1519,197 @@
       });
     });
 
+    function escapeAdminHtml(str) {
+      return String(str ?? '').replace(/[&<>"']/g, s => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[s]));
+    }
+
     // 3. CARGAR Y GESTIONAR USUARIOS
     async function loadUsuarios() {
       try {
         const raw = await fetchAdminJSON('/admin/users');
         const list = Array.isArray(raw) ? raw : [];
         globalUsuarios = list;
-        renderUsuarios(list);
+        applyUsuariosFilter();
+        if (globalAuditLogs.length > 0) {
+          renderAuditLogs(globalAuditLogs);
+        }
       } catch (err) {
-        renderTableError('tableUsuariosBody', 8, `No se pudieron cargar los usuarios (${err.message})`, 'loadUsuarios');
+        renderTableError('tableUsuariosBody', 9, `No se pudieron cargar los usuarios (${escapeAdminHtml(err.message)})`, 'loadUsuarios');
         showToast('Error al cargar usuarios', err.message, 'error');
       }
+    }
+
+    function applyUsuariosFilter() {
+      const q = (document.getElementById('searchUserInput')?.value || '').toLowerCase().trim();
+      const statusFilter = document.getElementById('filterUserStatus')?.value || 'all';
+      const filtered = globalUsuarios.filter(u => {
+        const isBlocked = Boolean(u.esta_bloqueado);
+        if (statusFilter === 'blocked' && !isBlocked) return false;
+        if (statusFilter === 'active' && isBlocked) return false;
+        if (!q) return true;
+        return (
+          (u.username && String(u.username).toLowerCase().includes(q)) ||
+          (u.email && String(u.email).toLowerCase().includes(q))
+        );
+      });
+      renderUsuarios(filtered);
     }
 
     function renderUsuarios(list) {
       const tbody = document.getElementById('tableUsuariosBody');
       tbody.innerHTML = '';
       if (!list || list.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="8" style="text-align:center; color:var(--text-muted); padding:1.5rem;">No se encontraron usuarios.</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="9" style="text-align:center; color:var(--text-muted); padding:1.5rem;">No se encontraron usuarios.</td></tr>';
         return;
       }
       list.forEach(u => {
+        const isBlocked = Boolean(u.esta_bloqueado);
+        const safeId = escapeAdminHtml(u.id || '');
+        const safeUsername = escapeAdminHtml(u.username || '-');
+        const safeEmail = escapeAdminHtml(u.email || '-');
+        const safeVip = escapeAdminHtml(u.vip_level || 'Panda Bronce');
+        const safeReason = escapeAdminHtml(u.motivo_bloqueo || 'Actividad inorgánica / sospechosa');
+
         const tr = document.createElement('tr');
+        if (isBlocked) {
+          tr.style.background = 'rgba(239, 68, 68, 0.08)';
+        }
         tr.innerHTML = `
-          <td><strong>${u.username}</strong></td>
-          <td style="color:var(--text-muted); font-size:0.78rem;">${u.email || '-'}</td>
+          <td><strong>${safeUsername}</strong></td>
+          <td style="color:var(--text-muted); font-size:0.78rem;">${safeEmail}</td>
           <td style="font-family:var(--font-mono); font-weight:800; color:var(--accent-gold);">${Number(u.balance_diamantes || 0).toLocaleString()} 💎</td>
           <td style="font-family:var(--font-mono); color:var(--text-muted);">${Number(u.balance_bono_diamantes || 0).toLocaleString()} 💎</td>
-          <td><span class="status-badge" style="background:rgba(245,158,11,0.1); color:var(--accent-gold);">${u.vip_level || 'Panda Bronce'}</span></td>
+          <td><span class="status-badge" style="background:rgba(245,158,11,0.1); color:var(--accent-gold);">${safeVip}</span></td>
           <td>
             <span class="status-badge ${u.cuenta_verificada ? 'active' : 'inactive'}">
               ${u.cuenta_verificada ? '✓ VERIFICADA' : 'NO VERIFICADA'}
             </span>
           </td>
+          <td>
+            ${isBlocked
+              ? `<span class="status-badge rejected">🚫 BLOQUEADO</span><div title="${safeReason}" style="font-size:0.68rem; color:#fca5a5; margin-top:3px; max-width:190px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${safeReason}</div>`
+              : `<span class="status-badge active">● ACTIVO</span>`
+            }
+          </td>
           <td style="color:var(--text-muted); font-size:0.75rem;">${formatAdminDate(u.created_at, true)}</td>
           <td>
-            <button type="button" class="btn-sm-action" onclick="abrirEditarUsuario('${u.id}')">Editar Saldo / VIP</button>
+            <div class="table-actions">
+              <button type="button" class="btn-sm-action" data-action="edit-user" data-user-id="${safeId}">Editar Saldo / VIP</button>
+              ${isBlocked
+                ? `<button type="button" class="btn-sm-action success" data-action="unblock-user" data-user-id="${safeId}" data-username="${safeUsername}">✅ Desbloquear</button>`
+                : `<button type="button" class="btn-sm-action danger" data-action="block-user" data-user-id="${safeId}" data-username="${safeUsername}">🚫 Bloquear</button>`
+              }
+            </div>
           </td>
         `;
         tbody.appendChild(tr);
       });
     }
 
-    document.getElementById('searchUserInput')?.addEventListener('input', (e) => {
-      const q = e.target.value.toLowerCase().trim();
-      const filtered = globalUsuarios.filter(u =>
-        (u.username && u.username.toLowerCase().includes(q)) ||
-        (u.email && u.email.toLowerCase().includes(q))
-      );
-      renderUsuarios(filtered);
+    document.getElementById('searchUserInput')?.addEventListener('input', applyUsuariosFilter);
+    document.getElementById('filterUserStatus')?.addEventListener('change', applyUsuariosFilter);
+
+    document.getElementById('tableUsuariosBody')?.addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-action]');
+      if (!btn) return;
+      const action = btn.getAttribute('data-action');
+      const userId = btn.getAttribute('data-user-id') || '';
+      const username = btn.getAttribute('data-username') || '';
+      if (action === 'edit-user') {
+        abrirEditarUsuario(userId);
+      } else if (action === 'block-user') {
+        abrirBloquearUsuario(userId, username);
+      } else if (action === 'unblock-user') {
+        desbloquearUsuario(userId, username);
+      }
     });
+
+    function abrirBloquearUsuario(userId, username, defaultReason = '') {
+      const u = globalUsuarios.find(x =>
+        (userId && String(x.id) === String(userId)) ||
+        (username && String(x.username || '').toLowerCase() === String(username).toLowerCase())
+      );
+      const resolvedId = u ? u.id : (userId || '');
+      const resolvedName = u ? u.username : (username || userId || 'Usuario');
+      const reasonText = String(defaultReason || '').trim() || 'Actividad inorgánica / sospechosa';
+
+      document.getElementById('blockUserId').value = resolvedId;
+      document.getElementById('blockTargetUsername').value = resolvedName;
+      document.getElementById('blockUsernameDisplay').value = resolvedName;
+
+      const presetSel = document.getElementById('blockReasonPreset');
+      const reasonInp = document.getElementById('blockReasonInput');
+      if (presetSel) {
+        const hasOption = Array.from(presetSel.options).some(opt => opt.value === reasonText && opt.value !== 'custom');
+        presetSel.value = hasOption ? reasonText : 'custom';
+      }
+      if (reasonInp) {
+        reasonInp.value = reasonText;
+      }
+      document.getElementById('modalBlockUser')?.classList.add('open');
+      setTimeout(() => reasonInp?.focus(), 60);
+    }
+
+    function closeBlockModal() {
+      document.getElementById('modalBlockUser')?.classList.remove('open');
+    }
+
+    document.getElementById('blockReasonPreset')?.addEventListener('change', (e) => {
+      const val = e.target.value;
+      const inp = document.getElementById('blockReasonInput');
+      if (!inp) return;
+      if (val !== 'custom') {
+        inp.value = val;
+      } else {
+        inp.focus();
+      }
+    });
+
+    document.getElementById('formBlockUser')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const userId = document.getElementById('blockUserId').value.trim();
+      const username = document.getElementById('blockTargetUsername').value.trim();
+      const motivo = document.getElementById('blockReasonInput').value.trim() || 'Actividad inorgánica / sospechosa';
+      const btn = document.getElementById('btnConfirmBlockUser');
+      const origTxt = btn ? btn.innerHTML : '';
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = '⏳ Bloqueando...';
+      }
+      try {
+        await fetchAdminJSON('/admin/users/bloquear', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ user_id: userId, username, bloquear: true, motivo })
+        }, 0);
+        closeBlockModal();
+        showToast('Usuario Bloqueado', `${username || userId} fue suspendido por: ${motivo}`);
+        await Promise.allSettled([loadUsuarios(), loadAuditLogs(), loadStats()]);
+      } catch (err) {
+        showToast('Error al bloquear', err.message, 'error');
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.innerHTML = origTxt;
+        }
+      }
+    });
+
+    async function desbloquearUsuario(userId, username) {
+      const label = username || userId;
+      if (!confirm(`¿Confirmas desbloquear la cuenta de "${label}"? El usuario podrá volver a iniciar sesión y operar.`)) return;
+      try {
+        await fetchAdminJSON('/admin/users/bloquear', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ user_id: userId, username, bloquear: false })
+        }, 0);
+        showToast('Usuario Desbloqueado', `${label} ya puede volver a acceder a su cuenta.`);
+        await Promise.allSettled([loadUsuarios(), loadAuditLogs(), loadStats()]);
+      } catch (err) {
+        showToast('Error al desbloquear', err.message, 'error');
+      }
+    }
 
     function abrirEditarUsuario(userId) {
       const u = globalUsuarios.find(x => x.id === userId);
@@ -1697,53 +1897,83 @@
       }
     }
 
-    function escapeAdminHtml(str) {
-      return String(str ?? '').replace(/[&<>"']/g, s => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[s]));
-    }
-
     // 6. CARGAR LOGS DE AUDITORÍA
     async function loadAuditLogs() {
       try {
         const raw = await fetchAdminJSON('/admin/audit-logs');
-        const list = Array.isArray(raw) ? raw : [];
-        const tbody = document.getElementById('tableAuditoriaBody');
-        tbody.innerHTML = '';
-        if (list.length === 0) {
-          tbody.innerHTML = '<tr><td colspan="7" style="text-align:center; color:var(--text-muted); padding:1.5rem;">Sin registros de auditoría aún.</td></tr>';
-          return;
-        }
-        list.forEach(item => {
-          const act = String(item.action || 'UNKNOWN');
-          const delta = Number(item.delta || 0);
-          const before = Number(item.balance_before || 0);
-          const after = Number(item.balance_after || 0);
-          let badgeCls = 'neutral';
-          if (act.startsWith('BLOCKED_')) badgeCls = 'blocked';
-          else if (act === 'ADMIN_EDIT') badgeCls = 'admin';
-          else if (act.includes('WIN') || act.includes('DEPOSIT') || act.includes('CHEST') || act.includes('SURVEY') || act.includes('VIP') || act.includes('BONUS')) badgeCls = 'win';
-
-          const deltaStr = delta > 0 ? `+${delta.toLocaleString()} 💎` : `${delta.toLocaleString()} 💎`;
-          const deltaColor = delta > 0 ? 'var(--accent-green)' : (delta < 0 ? '#f87171' : 'var(--text-muted)');
-
-          const tr = document.createElement('tr');
-          if (badgeCls === 'blocked') {
-            tr.style.background = 'rgba(239, 68, 68, 0.06)';
-          }
-          tr.innerHTML = `
-            <td style="font-size:0.75rem; color:var(--text-muted); white-space:nowrap;">${formatAdminDate(item.created_at)}</td>
-            <td><strong>${escapeAdminHtml(item.username || '-')}</strong></td>
-            <td><span class="audit-action-badge ${badgeCls}">${escapeAdminHtml(act)}</span></td>
-            <td style="font-family:var(--font-mono); font-weight:800; color:${deltaColor};">${deltaStr}</td>
-            <td style="font-family:var(--font-mono); font-size:0.78rem;">${before.toLocaleString()} &rarr; <strong>${after.toLocaleString()}</strong></td>
-            <td style="font-family:var(--font-mono); font-size:0.72rem; color:var(--text-muted);">${escapeAdminHtml(item.ip_address || '-')}</td>
-            <td style="font-size:0.75rem; color:var(--text-muted); max-width:260px; word-break:break-word;">${escapeAdminHtml(item.details || '-')}</td>
-          `;
-          tbody.appendChild(tr);
-        });
+        globalAuditLogs = Array.isArray(raw) ? raw : [];
+        renderAuditLogs(globalAuditLogs);
       } catch (err) {
-        renderTableError('tableAuditoriaBody', 7, `No se pudieron cargar los logs (${err.message})`, 'loadAuditLogs');
+        renderTableError('tableAuditoriaBody', 8, `No se pudieron cargar los logs (${escapeAdminHtml(err.message)})`, 'loadAuditLogs');
       }
     }
+
+    function renderAuditLogs(list) {
+      const tbody = document.getElementById('tableAuditoriaBody');
+      if (!tbody) return;
+      tbody.innerHTML = '';
+      if (!list || list.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="8" style="text-align:center; color:var(--text-muted); padding:1.5rem;">Sin registros de auditoría aún.</td></tr>';
+        return;
+      }
+      list.forEach(item => {
+        const act = String(item.action || 'UNKNOWN');
+        const delta = Number(item.delta || 0);
+        const before = Number(item.balance_before || 0);
+        const after = Number(item.balance_after || 0);
+        let badgeCls = 'neutral';
+        if (act.startsWith('BLOCKED_') || act === 'ADMIN_BLOCK_USER') badgeCls = 'blocked';
+        else if (act === 'ADMIN_UNBLOCK_USER') badgeCls = 'win';
+        else if (act === 'ADMIN_EDIT') badgeCls = 'admin';
+        else if (act.includes('WIN') || act.includes('DEPOSIT') || act.includes('CHEST') || act.includes('SURVEY') || act.includes('VIP') || act.includes('BONUS')) badgeCls = 'win';
+
+        const deltaStr = delta > 0 ? `+${delta.toLocaleString()} 💎` : `${delta.toLocaleString()} 💎`;
+        const deltaColor = delta > 0 ? 'var(--accent-green)' : (delta < 0 ? '#f87171' : 'var(--text-muted)');
+
+        const rawUser = String(item.username || '').trim();
+        const rawUid = String(item.user_id || '').trim();
+        let controlCell = '<span style="color:var(--text-muted); font-size:0.75rem;">-</span>';
+        if (rawUser && rawUser.toLowerCase() !== 'admin') {
+          const matchedUser = globalUsuarios.find(u =>
+            (rawUid && String(u.id || '') === rawUid) ||
+            (u.username && String(u.username).toLowerCase() === rawUser.toLowerCase())
+          );
+          if (matchedUser && matchedUser.esta_bloqueado) {
+            controlCell = '<span class="status-badge rejected" style="font-size:0.68rem;">🚫 Bloqueado</span>';
+          } else {
+            const safeUid = escapeAdminHtml(matchedUser ? matchedUser.id : rawUid);
+            const safeUname = escapeAdminHtml(matchedUser ? matchedUser.username : rawUser);
+            const safeAct = escapeAdminHtml(act);
+            controlCell = `<button type="button" class="btn-sm-action danger" data-action="audit-block" data-user-id="${safeUid}" data-username="${safeUname}" data-audit-action="${safeAct}">🚫 Bloquear</button>`;
+          }
+        }
+
+        const tr = document.createElement('tr');
+        if (badgeCls === 'blocked') {
+          tr.style.background = 'rgba(239, 68, 68, 0.06)';
+        }
+        tr.innerHTML = `
+          <td style="font-size:0.75rem; color:var(--text-muted); white-space:nowrap;">${formatAdminDate(item.created_at)}</td>
+          <td><strong>${escapeAdminHtml(item.username || '-')}</strong></td>
+          <td><span class="audit-action-badge ${badgeCls}">${escapeAdminHtml(act)}</span></td>
+          <td style="font-family:var(--font-mono); font-weight:800; color:${deltaColor};">${deltaStr}</td>
+          <td style="font-family:var(--font-mono); font-size:0.78rem;">${before.toLocaleString()} &rarr; <strong>${after.toLocaleString()}</strong></td>
+          <td style="font-family:var(--font-mono); font-size:0.72rem; color:var(--text-muted);">${escapeAdminHtml(item.ip_address || '-')}</td>
+          <td style="font-size:0.75rem; color:var(--text-muted); max-width:260px; word-break:break-word;">${escapeAdminHtml(item.details || '-')}</td>
+          <td>${controlCell}</td>
+        `;
+        tbody.appendChild(tr);
+      });
+    }
+
+    document.getElementById('tableAuditoriaBody')?.addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-action="audit-block"]');
+      if (!btn) return;
+      const userId = btn.getAttribute('data-user-id') || '';
+      const username = btn.getAttribute('data-username') || '';
+      const auditAction = btn.getAttribute('data-audit-action') || 'AUDIT';
+      abrirBloquearUsuario(userId, username, `Actividad inorgánica / sospechosa (${auditAction})`);
+    });
 
     async function loadAllAdminData() {
       if (!getAdminKey()) {
