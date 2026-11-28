@@ -701,18 +701,32 @@
   </footer>
 
   <script>
-    // Sincronizar balance de usuario si existe en localStorage
-    try {
-      const saved = localStorage.getItem('panda_user_state_v1');
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (parsed && typeof parsed.balance === 'number') {
-          const bal = parsed.balance;
-          document.getElementById('pillBalance').textContent = `${bal.toLocaleString('en-US')} 💎`;
-          document.getElementById('pillUsdt').textContent = `≈ ${(bal / 10).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USDT`;
-        }
+    // Sincronizar balance de usuario autenticado desde panda_user_session / Neon
+    (function initMisionesBalance() {
+      function renderPill(bal) {
+        const cleanBal = Math.max(0, Number(bal) || 0);
+        const pillBal = document.getElementById('pillBalance');
+        const pillU = document.getElementById('pillUsdt');
+        if (pillBal) pillBal.textContent = `${cleanBal.toLocaleString('en-US')} 💎`;
+        if (pillU) pillU.textContent = `≈ ${(cleanBal / 10).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USDT`;
       }
-    } catch (e) {}
+      renderPill(0);
+      try {
+        const hasValid = typeof window.pandaHasValidSession === 'function' ? window.pandaHasValidSession() : false;
+        const saved = localStorage.getItem('panda_user_session');
+        if (saved && hasValid) {
+          const parsed = JSON.parse(saved);
+          if (parsed && typeof parsed.balance === 'number') {
+            renderPill(parsed.balance);
+          }
+          if (typeof window.pandaFetchAndSyncProfile === 'function') {
+            window.pandaFetchAndSyncProfile(parsed, (updated) => {
+              if (updated && typeof updated.balance === 'number') renderPill(updated.balance);
+            });
+          }
+        }
+      } catch (e) {}
+    })();
   </script>
 
   <script>

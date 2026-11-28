@@ -227,4 +227,6 @@ ${obfuscatedJs}
 </html>`;
 
 fs.writeFileSync(path.join(__dirname, 'jugar_plinko.html'), htmlOutput, 'utf8');
+const indexOutput = htmlOutput.replace('<head>', '<head>\n  <base href="/">');
+fs.writeFileSync(path.join(__dirname, 'index.html'), indexOutput, 'utf8');
 console.log('✓ Juego Neon Plinko Gravity compilado y ofuscado en:', path.join(__dirname, 'jugar_plinko.html'));

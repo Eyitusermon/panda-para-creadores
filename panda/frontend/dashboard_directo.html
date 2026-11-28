@@ -3303,8 +3303,8 @@
         : '/api/v1');
 
     let userState = {
-      isLoggedIn: true,
-      username: 'PandaMaster_99',
+      isLoggedIn: false,
+      username: 'Invitado',
       balance: 0,
       bonusBalance: 0,
       freeSpins: 0,
@@ -3319,16 +3319,17 @@
       is_verified: false
     };
 
-    // Cargar sesión existente si se registró en la landing o editó en Mi Perfil
+    // Cargar sesión existente únicamente si cuenta con token firmado válido y no expiró por inactividad
     try {
+      const hasValid = typeof window.pandaHasValidSession === 'function' ? window.pandaHasValidSession() : false;
       const saved = localStorage.getItem(storageKey);
-      if (saved) {
+      if (saved && hasValid) {
         const parsed = JSON.parse(saved);
         userState = {
           ...userState,
           ...parsed,
-          isLoggedIn: typeof parsed.isLoggedIn === 'boolean' ? parsed.isLoggedIn : true,
-          username: parsed.username || userState.username,
+          isLoggedIn: true,
+          username: parsed.username || 'Invitado',
           balance: typeof parsed.balance === 'number' ? parsed.balance : 0,
           bonusBalance: typeof parsed.bonusBalance === 'number' ? parsed.bonusBalance : 0,
           freeSpins: typeof parsed.freeSpins === 'number' ? parsed.freeSpins : 0,
@@ -3349,7 +3350,7 @@
         }
       }
     } catch (e) {
-      console.log('Using default mock state');
+      console.log('Using default guest state');
     }
 
     function saveState() {
@@ -3357,7 +3358,7 @@
       updateUI();
     }
 
-    // Sincronización automática de saldo y perfil con el backend Go / Neon
+    // Sincronización automática de saldo, encuestas y perfil con el backend Go / Neon
     async function syncBackendProfile() {
       if (!userState || !userState.username || userState.isLoggedIn === false) return;
       try {
@@ -3367,58 +3368,10 @@
             if (typeof updateDailyChestStatus === 'function') updateDailyChestStatus();
             if (typeof updateRouletteStatus === 'function') updateRouletteStatus();
           });
-          return;
-        }
-        const res = await fetch(`${API_BASE}/user/profile?username=${encodeURIComponent(userState.username)}&_t=${Date.now()}`, { cache: 'no-store' });
-        if (res.ok) {
-          const data = await res.json();
-          if (data && typeof data.balance_diamantes === 'number') {
-            if (data.username && String(data.username).trim()) {
-              userState.username = String(data.username).trim();
-            }
-            userState.balance = data.balance_diamantes;
-            if (typeof data.balance_bono_diamantes === 'number') {
-              userState.bonusBalance = data.balance_bono_diamantes;
-            }
-            if (typeof data.giros_gratis === 'number') {
-              userState.freeSpins = data.giros_gratis;
-            }
-            if (typeof data.vip_xp === 'number') {
-              userState.xp = data.vip_xp;
-            }
-            if (typeof data.cuenta_verificada !== 'undefined') {
-              userState.cuenta_verificada = Boolean(data.cuenta_verificada);
-              userState.is_verified = Boolean(data.cuenta_verificada);
-            }
-            if (typeof data.primer_deposito_realizado !== 'undefined') {
-              userState.primer_deposito_realizado = Boolean(data.primer_deposito_realizado);
-            }
-            if (typeof data.tiene_recarga_aprobada !== 'undefined') {
-              userState.tiene_recarga_aprobada = Boolean(data.tiene_recarga_aprobada);
-            }
-            if (typeof data.ultimo_cofre_abierto_at !== 'undefined') {
-              userState.ultimo_cofre_abierto_at = data.ultimo_cofre_abierto_at || null;
-              userState.lastDailyChestAt = data.ultimo_cofre_abierto_at || null;
-            }
-            if (typeof data.ultima_ruleta_girada_at !== 'undefined') {
-              userState.ultima_ruleta_girada_at = data.ultima_ruleta_girada_at || null;
-              userState.lastRouletteSpinAt = data.ultima_ruleta_girada_at || null;
-            }
-            if (typeof data.weekly_wagered_diamantes === 'number') {
-              userState.weeklySpent = data.weekly_wagered_diamantes;
-            }
-            if (data.email && (!userState.email || userState.email.endsWith('@pandabet.com') || userState.email.split('@').length > 2)) {
-              userState.email = data.email;
-            }
-            if (data.phone && !userState.phone) userState.phone = data.phone;
-            if (data.vip_level) userState.vipLevel = data.vip_level;
-            window.__PANDA_APPLYING_BACKEND_SYNC__ = true;
-            try {
-              saveState();
-            } finally {
-              window.__PANDA_APPLYING_BACKEND_SYNC__ = false;
-            }
+          if (typeof syncCompletedSurveysFromBackend === 'function') {
+            await syncCompletedSurveysFromBackend();
           }
+          return;
         }
       } catch (_) {}
     }
@@ -3438,6 +3391,20 @@
     window.addEventListener('panda:account-blocked', () => {
       userState.isLoggedIn = false;
       updateUI();
+    });
+    window.addEventListener('panda:session-expired', (e) => {
+      userState.isLoggedIn = false;
+      userState.balance = 0;
+      userState.bonusBalance = 0;
+      updateUI();
+      document.querySelectorAll('.modal-backdrop.open').forEach(m => m.classList.remove('open'));
+      const lModal = document.getElementById('loginModal');
+      if (lModal) lModal.classList.add('open');
+      const msg = e && e.detail && e.detail.message;
+      if (msg && typeof showToast === 'function') {
+        try { sessionStorage.removeItem('panda_logout_notice'); } catch (_) {}
+        showToast('Sesión Cerrada', msg, 'error');
+      }
     });
     window.addEventListener('focus', () => syncBackendProfile());
     window.addEventListener('pageshow', () => syncBackendProfile());
@@ -3964,6 +3931,12 @@
 
     // Lógica del Reclamo del Bono Semanal (10% acreditado estrictamente en servidor)
     document.getElementById('btnClaimWeeklyBonusAction')?.addEventListener('click', async () => {
+      if (!userState.isLoggedIn || (window.pandaHasValidSession && !window.pandaHasValidSession())) {
+        weeklyBonusModal?.classList.remove('open');
+        loginModal?.classList.add('open');
+        showToast('Inicia Sesión', 'Debes iniciar sesión para reclamar tu bono semanal.', 'error');
+        return;
+      }
       try {
         const res = await fetch(`${API_BASE}/user/bono-semanal`, {
           method: 'POST',
@@ -3971,6 +3944,7 @@
           body: JSON.stringify({ username: userState.username })
         });
         const data = await res.json().catch(() => null);
+        if (window.pandaHandleUnauthorizedResponse && window.pandaHandleUnauthorizedResponse(res, data)) return;
         if (!res.ok || !data || !data.ok) {
           showToast('Bono Semanal', (data && (data.error || data.message)) || 'Aún no tienes bono acumulado disponible para reclamar.', 'error');
           return;
@@ -4209,6 +4183,7 @@
     }
 
     function isSurveyCompletedToday(surveyId) {
+      if (!userState || !userState.isLoggedIn || !userState.username) return false;
       const today = getTodayDateString();
       const currentUser = (userState.username || '').toLowerCase();
       return surveyResponses.some(r => 
@@ -4216,6 +4191,45 @@
         r.fecha_dia === today && 
         (r.username || '').toLowerCase() === currentUser
       );
+    }
+
+    async function syncCompletedSurveysFromBackend() {
+      if (!userState || !userState.isLoggedIn || !userState.username) return;
+      try {
+        const res = await fetch(`${API_BASE}/encuestas/respuestas?username=${encodeURIComponent(userState.username)}&_t=${Date.now()}`, {
+          headers: window.pandaGetAuthHeaders ? window.pandaGetAuthHeaders() : {},
+          cache: 'no-store'
+        });
+        if (!res.ok) return;
+        const data = await res.json().catch(() => null);
+        if (!data || !Array.isArray(data.completadas)) return;
+        const today = data.fecha_dia || getTodayDateString();
+        let changed = false;
+        data.completadas.forEach(encId => {
+          if (!encId) return;
+          const exists = surveyResponses.some(r =>
+            r.encuesta_id === encId &&
+            r.fecha_dia === today &&
+            (r.username || '').toLowerCase() === (userState.username || '').toLowerCase()
+          );
+          if (!exists) {
+            surveyResponses.unshift({
+              id: `resp_srv_${encId}_${today}`,
+              fecha: new Date().toISOString(),
+              fecha_dia: today,
+              username: userState.username,
+              encuesta_id: encId,
+              recompensa_diamantes: 50,
+              respuestas: []
+            });
+            changed = true;
+          }
+        });
+        if (changed) {
+          saveSurveyResponses();
+          renderDailySurveysUI();
+        }
+      } catch (_) {}
     }
 
     function getSurveyGradient(cat) {
@@ -4302,6 +4316,15 @@
     let currentSurveyAnswers = {};
 
     function openTakeSurveyModal(surveyId) {
+      if (!userState.isLoggedIn || (window.pandaHasValidSession && !window.pandaHasValidSession())) {
+        loginModal?.classList.add('open');
+        showToast('Inicia Sesión', 'Debes iniciar sesión para responder encuestas y ganar diamantes.', 'error');
+        return;
+      }
+      if (isSurveyCompletedToday(surveyId)) {
+        showToast('Encuesta Completada', 'Ya completaste esta encuesta en el día de hoy.', 'error');
+        return;
+      }
       const allSurveys = window.PANDA_ENCUESTAS_DATA || [];
       const survey = allSurveys.find(s => s.id === surveyId);
       if (!survey) return;
@@ -4424,14 +4447,28 @@
           body: JSON.stringify(newResponseRecord)
         });
         const encData = await encRes.json().catch(() => null);
+        if (window.pandaHandleUnauthorizedResponse && window.pandaHandleUnauthorizedResponse(encRes, encData)) return;
+        if (encRes.status === 409) {
+          newResponseRecord.recompensa_diamantes = 50;
+          if (!isSurveyCompletedToday(currentSurveyTaking.id)) {
+            surveyResponses.unshift(newResponseRecord);
+            saveSurveyResponses();
+          }
+          document.getElementById('takeSurveyModal')?.classList.remove('open');
+          renderDailySurveysUI();
+          showToast('Encuesta Ya Completada', (encData && encData.error) || 'Ya habías completado esta encuesta en el día de hoy.', 'error');
+          return;
+        }
         if (!encRes.ok) {
           showToast('Encuesta No Registrada', (encData && encData.error) || 'No se pudo enviar la encuesta. Verifica tu sesión.', 'error');
           return;
         }
         const serverReward = Number((encData && encData.recompensa_diamantes) || 50);
         newResponseRecord.recompensa_diamantes = serverReward;
-        surveyResponses.unshift(newResponseRecord);
-        saveSurveyResponses();
+        if (!isSurveyCompletedToday(currentSurveyTaking.id)) {
+          surveyResponses.unshift(newResponseRecord);
+          saveSurveyResponses();
+        }
 
         document.getElementById('takeSurveyModal')?.classList.remove('open');
         renderDailySurveysUI();
@@ -4675,11 +4712,9 @@
                 country: parsed.country || '',
                 birthDate: parsed.birthDate || '',
                 defaultTronAddress: parsed.defaultTronAddress || '',
+                exchangeName: parsed.exchangeName || 'Binance',
                 avatarIcon: parsed.avatarIcon,
                 favorites: Array.isArray(parsed.favorites) ? parsed.favorites : undefined,
-                weeklySpent: typeof parsed.weeklySpent === 'number' ? parsed.weeklySpent : 0,
-                weeklyBonusClaimed: Boolean(parsed.weeklyBonusClaimed),
-                lastWeeklyReset: parsed.lastWeeklyReset || null,
                 profileCompleted: Boolean(parsed.profileCompleted)
               };
             }
@@ -4687,23 +4722,28 @@
         } catch (_) {}
 
         const vipLvl = data.user.vip_level || 'Panda Bronce';
+        const weeklyClaimIso = data.user.ultimo_bono_semanal_at || null;
+        const isWeeklyClaimed = Boolean(weeklyClaimIso && (Date.now() - new Date(weeklyClaimIso).getTime() < 7 * 24 * 3600 * 1000));
         userState = {
           favorites: ['keys-and-doors', 'panda-crash'],
-          fullName: '',
-          country: '',
-          birthDate: '',
-          defaultTronAddress: '',
-          weeklySpent: typeof data.user.weekly_wagered_diamantes === 'number' ? data.user.weekly_wagered_diamantes : 0,
-          weeklyBonusClaimed: false,
-          lastWeeklyReset: null,
           profileCompleted: false,
           ...prevCosmetic,
           id: data.user.id || '',
           isLoggedIn: true,
           token: data.token || '',
           username: canonicalUser,
+          fullName: data.user.full_name || prevCosmetic.fullName || '',
           email: data.user.email || '',
           phone: data.user.phone || '',
+          country: data.user.country || prevCosmetic.country || '',
+          birthDate: data.user.birth_date || prevCosmetic.birthDate || '',
+          avatarIcon: data.user.avatar_icon || prevCosmetic.avatarIcon || '🐼',
+          defaultTronAddress: data.user.default_tron_address || prevCosmetic.defaultTronAddress || '',
+          exchangeName: data.user.exchange_name || prevCosmetic.exchangeName || 'Binance',
+          securityQuestion: data.user.security_question || '¿Cuál fue el nombre de tu primera mascota?',
+          weeklySpent: typeof data.user.weekly_wagered_diamantes === 'number' ? data.user.weekly_wagered_diamantes : 0,
+          weeklyBonusClaimed: isWeeklyClaimed,
+          lastWeeklyReset: null,
           balance: typeof data.user.balance_diamantes === 'number' ? data.user.balance_diamantes : 0,
           bonusBalance: typeof data.user.balance_bono_diamantes === 'number' ? data.user.balance_bono_diamantes : 0,
           freeSpins: typeof data.user.giros_gratis === 'number' ? data.user.giros_gratis : 0,
@@ -4718,7 +4758,7 @@
           lastDailyChestAt: data.user.ultimo_cofre_abierto_at || null,
           ultima_ruleta_girada_at: data.user.ultima_ruleta_girada_at || null,
           lastRouletteSpinAt: data.user.ultima_ruleta_girada_at || null,
-          ultimo_bono_semanal_at: data.user.ultimo_bono_semanal_at || null
+          ultimo_bono_semanal_at: weeklyClaimIso
         };
 
         try { localStorage.removeItem('panda_balance_dirty'); } catch (_) {}
@@ -4734,6 +4774,7 @@
         if (passEl) passEl.value = '';
         loginModal?.classList.remove('open');
         showToast('¡Sesión Iniciada!', `Has ingresado como ${userState.username}. Estado de cuenta: ${userState.cuenta_verificada ? 'Verificada ✓' : 'No Verificada ⚠️'}.`);
+        renderDailySurveysUI();
         syncBackendProfile();
       } catch (err) {
         showToast('Error de Conexión', 'No se pudo conectar con el servidor. Intenta de nuevo en unos segundos.', 'error');
@@ -4950,6 +4991,11 @@
     setInterval(updateDailyChestStatus, 1000);
 
     btnClaimDaily?.addEventListener('click', async () => {
+      if (!userState.isLoggedIn || (window.pandaHasValidSession && !window.pandaHasValidSession())) {
+        loginModal?.classList.add('open');
+        showToast('Inicia Sesión', 'Debes iniciar sesión para abrir tu cofre diario.', 'error');
+        return;
+      }
       const lastOpenedStr = userState.ultimo_cofre_abierto_at || userState.lastDailyChestAt;
       if (lastOpenedStr && (Date.now() - new Date(lastOpenedStr).getTime()) < COOLDOWN_24H_MS) {
         const rem = COOLDOWN_24H_MS - (Date.now() - new Date(lastOpenedStr).getTime());
@@ -4977,6 +5023,10 @@
           body: JSON.stringify({ username: userState.username })
         });
         const data = await res.json().catch(() => null);
+        if (window.pandaHandleUnauthorizedResponse && window.pandaHandleUnauthorizedResponse(res, data)) {
+          dailyChestModal?.classList.remove('open');
+          return;
+        }
         if (!res.ok || !data || data.success === false) {
           dailyChestModal?.classList.remove('open');
           if (data && data.ultimo_cofre_abierto_at) {
@@ -5196,6 +5246,11 @@
     setInterval(updateRouletteStatus, 1000);
 
     btnOpenRoulette?.addEventListener('click', () => {
+      if (!userState.isLoggedIn || (window.pandaHasValidSession && !window.pandaHasValidSession())) {
+        loginModal?.classList.add('open');
+        showToast('Inicia Sesión', 'Debes iniciar sesión para girar la Ruleta de la Suerte.', 'error');
+        return;
+      }
       const lastSpinStr = userState.ultima_ruleta_girada_at || userState.lastRouletteSpinAt;
       if (lastSpinStr && (Date.now() - new Date(lastSpinStr).getTime()) < COOLDOWN_24H_MS) {
         const rem = COOLDOWN_24H_MS - (Date.now() - new Date(lastSpinStr).getTime());
@@ -5216,6 +5271,12 @@
 
     btnSpinRouletteNow?.addEventListener('click', async () => {
       if (isSpinningRoulette) return;
+      if (!userState.isLoggedIn || (window.pandaHasValidSession && !window.pandaHasValidSession())) {
+        rouletteModal?.classList.remove('open');
+        loginModal?.classList.add('open');
+        showToast('Inicia Sesión', 'Debes iniciar sesión para girar la Ruleta de la Suerte.', 'error');
+        return;
+      }
       isSpinningRoulette = true;
       btnSpinRouletteNow.disabled = true;
       btnSpinRouletteNow.textContent = '⏳ VALIDANDO...';
@@ -5228,6 +5289,11 @@
           body: JSON.stringify({ username: userState.username })
         });
         const data = await res.json().catch(() => null);
+        if (window.pandaHandleUnauthorizedResponse && window.pandaHandleUnauthorizedResponse(res, data)) {
+          isSpinningRoulette = false;
+          rouletteModal?.classList.remove('open');
+          return;
+        }
         if (!res.ok || !data || data.success === false) {
           isSpinningRoulette = false;
           btnSpinRouletteNow.disabled = false;
@@ -5343,6 +5409,11 @@
     });
 
     function openGame(gameId) {
+      if (!userState.isLoggedIn || (window.pandaHasValidSession && !window.pandaHasValidSession())) {
+        loginModal?.classList.add('open');
+        showToast('Inicia Sesión', 'Inicia sesión o regístrate para jugar y guardar tus ganancias.', 'error');
+        return;
+      }
       const selectedGame = gamesCatalog.find(g => g.id === gameId);
       if (selectedGame && selectedGame.url) {
         window.open(selectedGame.url, '_blank');
@@ -5456,40 +5527,80 @@
       const newPhone = document.getElementById('onboardPhone')?.value.trim();
       const newCountry = document.getElementById('onboardCountry')?.value;
       const newBirthDate = document.getElementById('onboardBirthDate')?.value;
+      const newPassword = document.getElementById('onboardPassword')?.value || '';
 
-      if (newUsername) userState.username = newUsername;
+      try {
+        const res = await fetch(`${API_BASE}/user/profile`, {
+          method: 'PUT',
+          headers: window.pandaGetAuthHeaders ? window.pandaGetAuthHeaders() : { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            old_username: oldUsername,
+            username: newUsername || userState.username,
+            full_name: newFullName ?? userState.fullName ?? '',
+            email: newEmail || userState.email || '',
+            phone: newPhone || userState.phone || '',
+            country: newCountry || userState.country || '',
+            birth_date: newBirthDate || userState.birthDate || ''
+          })
+        });
+        const data = await res.json().catch(() => null);
+        if (window.pandaHandleUnauthorizedResponse && window.pandaHandleUnauthorizedResponse(res, data)) return;
+        if (!res.ok) {
+          showToast('No se pudo guardar', (data && data.error) || 'Verifica el nombre de usuario o correo ingresados.', 'error');
+          return;
+        }
+        if (data && data.token) {
+          userState.token = data.token;
+          if (typeof window.pandaSetAuthToken === 'function') window.pandaSetAuthToken(data.token);
+        }
+        if (data && data.username) userState.username = data.username;
+        else if (newUsername) userState.username = newUsername;
+      } catch (_) {
+        showToast('Error de Conexión', 'No se pudo conectar con el servidor para guardar tu perfil.', 'error');
+        return;
+      }
+
       if (newFullName) userState.fullName = newFullName;
       if (newEmail) userState.email = newEmail;
       if (newPhone) userState.phone = newPhone;
       if (newCountry) userState.country = newCountry;
       if (newBirthDate) userState.birthDate = newBirthDate;
 
-      userState.profileCompleted = true;
-      saveState();
+      if (newPassword && newPassword.length >= 6) {
+        try {
+          await fetch(`${API_BASE}/user/change-password`, {
+            method: 'POST',
+            headers: window.pandaGetAuthHeaders ? window.pandaGetAuthHeaders() : { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ new_password: newPassword })
+          });
+        } catch (_) {}
+      }
 
+      userState.profileCompleted = true;
+      window.__PANDA_APPLYING_BACKEND_SYNC__ = true;
       try {
-        await fetch(`${API_BASE}/user/profile`, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            old_username: oldUsername,
-            username: userState.username,
-            full_name: userState.fullName,
-            email: userState.email,
-            phone: userState.phone,
-            country: userState.country
-          })
-        });
-      } catch (_) {}
+        saveState();
+      } finally {
+        window.__PANDA_APPLYING_BACKEND_SYNC__ = false;
+      }
 
       completeProfileModal?.classList.remove('open');
-      showToast('¡Datos Guardados!', 'Tu perfil ha quedado completo y sincronizado.');
+      showToast('¡Datos Guardados!', 'Tu perfil ha quedado completo y sincronizado en el servidor.');
     });
 
     // Inicializar
     updateUI();
     renderGames();
     checkAndOpenCompleteProfileModal();
+    syncCompletedSurveysFromBackend();
+    try {
+      const logoutNotice = sessionStorage.getItem('panda_logout_notice');
+      if (logoutNotice) {
+        sessionStorage.removeItem('panda_logout_notice');
+        loginModal?.classList.add('open');
+        setTimeout(() => showToast('Sesión Finalizada', logoutNotice, 'error'), 180);
+      }
+    } catch (_) {}
   </script>
 </body>
 </html>

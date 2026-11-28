@@ -229,4 +229,6 @@ ${obfuscatedJs}
 </html>`;
 
 fs.writeFileSync(path.join(__dirname, 'jugar_slots.html'), htmlOutput, 'utf8');
+const indexOutput = htmlOutput.replace('<head>', '<head>\n  <base href="/">');
+fs.writeFileSync(path.join(__dirname, 'index.html'), indexOutput, 'utf8');
 console.log('✓ Juego Golden Panda Slots compilado y ofuscado en:', path.join(__dirname, 'jugar_slots.html'));

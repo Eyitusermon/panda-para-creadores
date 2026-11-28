@@ -148,21 +148,30 @@ class NeonPlinkoGame {
 
   private loadSession(): UserSession {
     const fallback: UserSession = {
-      isLoggedIn: true,
-      username: 'PandaMaster_99',
-      balance: 15000,
-      bonusBalance: 30000,
-      freeSpins: 150,
+      isLoggedIn: false,
+      username: 'Invitado',
+      balance: 0,
+      bonusBalance: 0,
+      freeSpins: 0,
       vipLevel: 'Panda Bronce',
-      xp: 650,
+      xp: 0,
       xpTarget: 1000,
       cuenta_verificada: false,
       is_verified: false
     };
+    const w = window as any;
+    if (typeof w.pandaHasValidSession === 'function' && !w.pandaHasValidSession()) {
+      w.pandaLogoutSession?.('Inicia sesión para jugar y guardar tus ganancias.', true);
+      return fallback;
+    }
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
-      if (raw) return { ...fallback, ...JSON.parse(raw) };
-    } catch (_) {}
+      if (raw) {
+        return { ...fallback, ...JSON.parse(raw), isLoggedIn: true };
+      }
+    } catch {
+      // Ignorar errores de parseo
+    }
     return fallback;
   }
 

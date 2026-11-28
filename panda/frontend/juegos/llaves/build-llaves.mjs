@@ -250,4 +250,6 @@ ${obfuscatedJs}
 </html>`;
 
 fs.writeFileSync(path.join(__dirname, 'jugar_llaves.html'), htmlOutput, 'utf8');
+const indexOutput = htmlOutput.replace('<head>', '<head>\n  <base href="/">');
+fs.writeFileSync(path.join(__dirname, 'index.html'), indexOutput, 'utf8');
 console.log('✓ Juego Llaves y Puertas: Bóveda Panda compilado y ofuscado en:', path.join(__dirname, 'jugar_llaves.html'));

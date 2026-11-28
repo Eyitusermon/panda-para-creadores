@@ -1129,14 +1129,14 @@
     }
     loadOfficialRechargeAddress();
 
-    // 1. Cargar estado de sesión del usuario
+    // 1. Cargar estado de sesión del usuario (requiere sesión autenticada válida)
     let userState = {
-      isLoggedIn: true,
-      username: 'PandaMaster_99',
+      isLoggedIn: false,
+      username: 'Invitado',
       fullName: '',
-      email: 'pandamaster_99@pandabet.com',
-      phone: '+34 612 000000',
-      country: 'ES',
+      email: '',
+      phone: '',
+      country: 'VE',
       balance: 0,
       bonusBalance: 0,
       freeSpins: 0,
@@ -1145,6 +1145,10 @@
       xpTarget: 1000
     };
 
+    if (typeof window.pandaHasValidSession === 'function' && !window.pandaHasValidSession()) {
+      window.pandaLogoutSession('Inicia sesión para recargar diamantes en tu cuenta.', true);
+    }
+
     try {
       const saved = localStorage.getItem(storageKey);
       if (saved) {
@@ -1152,37 +1156,20 @@
         userState = { ...userState, ...parsed };
       }
     } catch (e) {
-      console.log('Using default mock state');
+      console.log('Using default guest state');
     }
 
     async function syncBackendProfile() {
       if (!userState || !userState.username || userState.isLoggedIn === false) return;
       try {
-        if (typeof window.pandaFlushPendingBalanceSync === 'function') {
-          await window.pandaFlushPendingBalanceSync(userState.username);
-        }
-        const res = await fetch(`${API_BASE}/user/profile?username=${encodeURIComponent(userState.username)}&_t=${Date.now()}`, { cache: 'no-store' });
-        if (res.ok) {
-          const data = await res.json();
-          if (data && typeof data.balance_diamantes === 'number') {
-            userState.balance = data.balance_diamantes;
-            if (typeof data.primer_deposito_realizado !== 'undefined') {
-              userState.primer_deposito_realizado = Boolean(data.primer_deposito_realizado);
-            }
-            if (typeof data.tiene_recarga_aprobada !== 'undefined') {
-              userState.tiene_recarga_aprobada = Boolean(data.tiene_recarga_aprobada);
-            }
-            window.__PANDA_APPLYING_BACKEND_SYNC__ = true;
-            try {
-              localStorage.setItem(storageKey, JSON.stringify(userState));
-            } finally {
-              window.__PANDA_APPLYING_BACKEND_SYNC__ = false;
-            }
+        if (typeof window.pandaFetchAndSyncProfile === 'function') {
+          await window.pandaFetchAndSyncProfile(userState, () => {
             const topNavEl = document.getElementById('topNavDiamonds');
             if (topNavEl) topNavEl.textContent = userState.balance.toLocaleString('en-US') + ' 💎';
             const navUsdt = document.getElementById('topNavUsdt');
             if (navUsdt) navUsdt.textContent = '≈ ' + (userState.balance / DIAMOND_RATE).toFixed(2) + ' USDT';
-          }
+          });
+          return;
         }
       } catch (_) {}
     }
@@ -1275,26 +1262,14 @@
     async function checkDepositApproval(txHash, silent = false) {
       if (!currentPendingDeposit) return;
       try {
-        const res = await fetch(`${API_BASE}/wallet/recarga-status?tx_hash=${encodeURIComponent(txHash)}`);
+        const res = await fetch(`${API_BASE}/wallet/recarga-status?tx_hash=${encodeURIComponent(txHash)}&_t=${Date.now()}`, { cache: 'no-store' });
         if (res.ok) {
           const data = await res.json();
           const isApproved = data && (data.estado === 'APROBADA' || data.estado === 'APROBADO' || data.estado === 'COMPLETADO');
           if (isApproved) {
-            onDepositApproved(data);
+            await onDepositApproved(data);
             return;
           }
-        }
-      } catch (_) {
-        // Fallback local: verificar si en localStorage ya fue marcado como APROBADA
-      }
-
-      // Check local storage records
-      try {
-        const storedList = JSON.parse(localStorage.getItem('panda_depositos_list') || '[]');
-        const match = storedList.find(d => d.tx_hash === txHash);
-        if (match && (match.estado === 'APROBADA' || match.estado === 'APROBADO' || match.estado === 'COMPLETADO')) {
-          onDepositApproved(match);
-          return;
         }
       } catch (_) {}
 
@@ -1303,27 +1278,19 @@
       }
     }
 
-    function onDepositApproved(depData) {
+    async function onDepositApproved(depData) {
+      if (currentPendingDeposit && currentPendingDeposit.__alreadyProcessed) return;
+      if (currentPendingDeposit) currentPendingDeposit.__alreadyProcessed = true;
+
       if (pollIntervalId) {
         clearInterval(pollIntervalId);
         pollIntervalId = null;
       }
 
-      const diamondsToAdd = parseFloat(depData.monto_diamantes) || (currentPendingDeposit.monto_usdt * DIAMOND_RATE);
+      const diamondsToAdd = Math.round(parseFloat(depData.monto_diamantes) || (currentPendingDeposit.monto_usdt * DIAMOND_RATE));
 
-      // Acreditar saldo en el momento exacto en que pasa a APROBADA
-      userState.balance = (userState.balance || 0) + diamondsToAdd;
-      userState.xp = (userState.xp || 0) + Math.floor((parseFloat(depData.monto_usdt) || currentPendingDeposit.monto_usdt) * 2);
-
-      const isFirstDeposit = !userState.primer_deposito_realizado && !userState.firstDepositDone;
-      if (isFirstDeposit) {
-        userState.bonusBalance = (userState.bonusBalance || 0) + (diamondsToAdd * 2);
-        userState.primer_deposito_realizado = true;
-        userState.firstDepositDone = true;
-      }
-
-      localStorage.setItem(storageKey, JSON.stringify(userState));
-      syncBackendProfile();
+      // Sincronizar saldo real acreditado por el servidor (nunca sumar bonos locales duplicables)
+      await syncBackendProfile();
 
       // Actualizar registro en lista local a APROBADA
       try {
@@ -1365,7 +1332,7 @@
 
       currentPendingDeposit = {
         id: 'dep_' + Date.now(),
-        username: userState.username || 'Panda_Player',
+        username: userState.username || 'Invitado',
         monto_usdt: usdtVal,
         monto_diamantes: diamondsToAdd,
         tx_hash: txIdVal,
@@ -1374,18 +1341,11 @@
         fecha_creacion: new Date().toISOString()
       };
 
-      // Guardar en tabla local de depósitos con estado PENDIENTE
+      // Enviar inserción a la API Go / DB PostgreSQL (valida sesión y unicidad de TxID)
       try {
-        const storedList = JSON.parse(localStorage.getItem('panda_depositos_list') || '[]');
-        storedList.unshift(currentPendingDeposit);
-        localStorage.setItem('panda_depositos_list', JSON.stringify(storedList));
-      } catch (_) {}
-
-      // Enviar inserción a la API Go / DB PostgreSQL
-      try {
-        await fetch(`${API_BASE}/wallet/recargar`, {
+        const depRes = await fetch(`${API_BASE}/wallet/recargar`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: window.pandaGetAuthHeaders ? window.pandaGetAuthHeaders() : { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             username: currentPendingDeposit.username,
             monto_usdt: usdtVal,
@@ -1393,9 +1353,23 @@
             wallet_destino: OFFICIAL_TRON_ADDRESS
           })
         });
+        const depData = await depRes.json().catch(() => null);
+        if (window.pandaHandleUnauthorizedResponse && window.pandaHandleUnauthorizedResponse(depRes, depData)) return;
+        if (!depRes.ok) {
+          showToast('Recarga Rechazada', (depData && depData.error) || 'Este TxID ya fue utilizado anteriormente o es inválido.');
+          return;
+        }
       } catch (_) {
-        // En modo offline continúa con tabla local
+        showToast('Error de Conexión', 'No se pudo conectar con el servidor para registrar la recarga.');
+        return;
       }
+
+      // Guardar en tabla local de depósitos con estado PENDIENTE
+      try {
+        const storedList = JSON.parse(localStorage.getItem('panda_depositos_list') || '[]');
+        storedList.unshift(currentPendingDeposit);
+        localStorage.setItem('panda_depositos_list', JSON.stringify(storedList));
+      } catch (_) {}
 
       // Actualizar campos en el modal PENDIENTE
       document.getElementById('pendingUsdtAmount').textContent = `${usdtVal.toFixed(2)} USDT`;
@@ -1438,48 +1412,42 @@
       }, 100);
     });
 
-    // Función para completar y acreditar la recarga simulada a los 5 segundos
+    // Función para completar y acreditar la recarga simulada a los 5 segundos (estrictamente validada en servidor)
     async function completeSimulatedDeposit(deposit) {
       if (!deposit || deposit.__alreadyProcessed) return;
       deposit.__alreadyProcessed = true;
 
-      // Intentar aprobación en backend Neon
       let backendCredited = false;
+      let serverError = '';
       try {
         const res = await fetch(`${API_BASE}/wallet/aprobar-recarga`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: window.pandaGetAuthHeaders ? window.pandaGetAuthHeaders() : { 'Content-Type': 'application/json' },
           body: JSON.stringify({ tx_hash: deposit.tx_hash })
         });
+        const data = await res.json().catch(() => null);
+        if (window.pandaHandleUnauthorizedResponse && window.pandaHandleUnauthorizedResponse(res, data)) return;
         if (res.ok) {
-          const data = await res.json().catch(() => null);
           backendCredited = Boolean(data && (data.success === true || data.status === 'ok' || data.nuevo_estado === 'APROBADA'));
         }
+        if (!backendCredited && data && data.error) {
+          serverError = data.error;
+        }
       } catch (_) {}
+
+      if (!backendCredited) {
+        document.getElementById('processingModal')?.classList.remove('open');
+        showToast('Recarga No Aprobada', serverError || 'Este TxID ya fue acreditado anteriormente o no es válido.');
+        return;
+      }
 
       deposit.estado = 'APROBADA';
       const addedDiamonds = Math.round(Number(deposit.monto_diamantes) || 0);
 
-      if (backendCredited) {
-        // Neon ya acreditó los diamantes vía trigger; sincronizamos el saldo oficial
-        await syncBackendProfile();
-        userState.primer_deposito_realizado = true;
-        userState.tiene_recarga_aprobada = true;
-      } else {
-        // Si no acreditó el trigger (ej. TxID duplicado o modo offline), acreditamos y empujamos al backend
-        userState.balance = (Number(userState.balance) || 0) + addedDiamonds;
-        userState.primer_deposito_realizado = true;
-        userState.tiene_recarga_aprobada = true;
-        window.__PANDA_APPLYING_BACKEND_SYNC__ = true;
-        try {
-          localStorage.setItem(storageKey, JSON.stringify(userState));
-        } finally {
-          window.__PANDA_APPLYING_BACKEND_SYNC__ = false;
-        }
-        if (typeof window.pandaSyncBalanceToBackend === 'function') {
-          await window.pandaSyncBalanceToBackend(userState);
-        }
-      }
+      // Neon ya acreditó los diamantes una única vez; sincronizamos el saldo oficial real
+      await syncBackendProfile();
+      userState.primer_deposito_realizado = true;
+      userState.tiene_recarga_aprobada = true;
 
       // Actualizar tabla local de depósitos
       try {

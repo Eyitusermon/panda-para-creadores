@@ -41,11 +41,13 @@
   window.API_BASE = apiBase;
 
   // ===========================================================================
-  // MOTOR CENTRALIZADO DE SINCRONIZACIÓN DE SALDO CON NEON (BIDIRECCIONAL)
+  // MOTOR CENTRALIZADO DE SESIÓN, INACTIVIDAD (20 MIN) Y SINCRONIZACIÓN NEON
   // ===========================================================================
   const SESSION_KEY = 'panda_user_session';
   const TOKEN_KEY = 'panda_auth_token';
   const DIRTY_KEY = 'panda_balance_dirty';
+  const LAST_ACTIVITY_KEY = 'panda_last_activity_at';
+  const INACTIVITY_LIMIT_MS = 20 * 60 * 1000; // 20 minutos sin actividad
   const rawSetItem = Storage.prototype.setItem;
   const rawRemoveItem = Storage.prototype.removeItem;
   window.__PANDA_APPLYING_BACKEND_SYNC__ = false;
@@ -58,27 +60,82 @@
     }
   }
 
+  function getPortalRedirectHref() {
+    if (window.location.pathname.includes('/juegos/')) {
+      return '../../portal_directo.html';
+    }
+    if (window.location.protocol === 'file:') {
+      return './portal_directo.html';
+    }
+    return '/portal';
+  }
+
+  function isPublicAuthOrLandingPage() {
+    const p = (window.location.pathname || '').toLowerCase();
+    if (p.includes('/portal') || p.endsWith('portal.html') || p.endsWith('portal_directo.html')) return true;
+    if (p.includes('/terminos') || p.endsWith('terminos.html')) return true;
+    if (p.includes('/administradores')) return true;
+    if ((p === '/' || p.endsWith('/frontend/') || p.endsWith('/frontend/index.html')) && !p.includes('/juegos/')) return true;
+    return false;
+  }
+
   window.pandaGetAuthToken = function () {
     try {
       const t = localStorage.getItem(TOKEN_KEY);
       if (t && String(t).trim()) return String(t).trim();
     } catch (_) {}
     const s = readSessionSafe();
-    return s && s.token ? String(s.token).trim() : '';
+    if (s && s.token && String(s.token).trim()) {
+      const tok = String(s.token).trim();
+      try { rawSetItem.call(localStorage, TOKEN_KEY, tok); } catch (_) {}
+      return tok;
+    }
+    return '';
+  };
+
+  let lastTouchWriteMs = 0;
+  window.pandaTouchActivity = function (force) {
+    const now = Date.now();
+    if (!force && now - lastTouchWriteMs < 4000) return;
+    if (!window.pandaGetAuthToken()) return;
+    lastTouchWriteMs = now;
+    try {
+      rawSetItem.call(localStorage, LAST_ACTIVITY_KEY, String(now));
+    } catch (_) {}
   };
 
   window.pandaSetAuthToken = function (tok) {
     try {
       const clean = String(tok || '').trim();
-      if (clean) rawSetItem.call(localStorage, TOKEN_KEY, clean);
-      else rawRemoveItem.call(localStorage, TOKEN_KEY);
+      if (clean) {
+        rawSetItem.call(localStorage, TOKEN_KEY, clean);
+        lastTouchWriteMs = Date.now();
+        rawSetItem.call(localStorage, LAST_ACTIVITY_KEY, String(lastTouchWriteMs));
+      } else {
+        rawRemoveItem.call(localStorage, TOKEN_KEY);
+        rawRemoveItem.call(localStorage, LAST_ACTIVITY_KEY);
+      }
     } catch (_) {}
   };
 
   window.pandaClearAuthToken = function () {
     try {
       rawRemoveItem.call(localStorage, TOKEN_KEY);
+      rawRemoveItem.call(localStorage, LAST_ACTIVITY_KEY);
     } catch (_) {}
+  };
+
+  window.pandaHasValidSession = function () {
+    const s = readSessionSafe();
+    const tok = window.pandaGetAuthToken();
+    return Boolean(
+      s &&
+      s.isLoggedIn !== false &&
+      s.username &&
+      String(s.username).trim() &&
+      !String(s.username).includes('@') &&
+      tok
+    );
   };
 
   window.pandaGetAuthHeaders = function (extra) {
@@ -90,6 +147,109 @@
     }
     return headers;
   };
+
+  let lastTracked = null;
+  let syncQueueChain = Promise.resolve(null);
+  let lastQueuedSig = '';
+  let activeSyncCount = 0;
+
+  window.pandaLogoutSession = function (reasonMsg, shouldRedirect) {
+    const cleanMsg = String(reasonMsg || '').trim();
+    try { rawRemoveItem.call(localStorage, TOKEN_KEY); } catch (_) {}
+    try { rawRemoveItem.call(localStorage, DIRTY_KEY); } catch (_) {}
+    try { rawRemoveItem.call(localStorage, LAST_ACTIVITY_KEY); } catch (_) {}
+    window.__PANDA_APPLYING_BACKEND_SYNC__ = true;
+    try {
+      rawSetItem.call(localStorage, SESSION_KEY, JSON.stringify({ isLoggedIn: false }));
+    } catch (_) {} finally {
+      window.__PANDA_APPLYING_BACKEND_SYNC__ = false;
+    }
+    lastTracked = null;
+    lastQueuedSig = '';
+    if (cleanMsg) {
+      try { sessionStorage.setItem('panda_logout_notice', cleanMsg); } catch (_) {}
+    }
+    try {
+      window.dispatchEvent(new CustomEvent('panda:session-expired', { detail: { message: cleanMsg } }));
+    } catch (_) {}
+    if (shouldRedirect && !isPublicAuthOrLandingPage()) {
+      window.location.href = getPortalRedirectHref();
+    }
+  };
+
+  window.pandaHandleUnauthorizedResponse = function (res, data) {
+    if (res && res.status === 401) {
+      const msg = (data && data.error) || 'Tu sesión expiró o se cerró por inactividad. Inicia sesión nuevamente.';
+      window.pandaLogoutSession(msg, true);
+      return true;
+    }
+    return false;
+  };
+
+  function checkIdleExpiredNow() {
+    const tok = window.pandaGetAuthToken();
+    if (!tok) return false;
+    let lastAct = 0;
+    try {
+      lastAct = Number(localStorage.getItem(LAST_ACTIVITY_KEY) || 0);
+    } catch (_) {}
+    if (lastAct > 0 && (Date.now() - lastAct) > INACTIVITY_LIMIT_MS) {
+      window.pandaLogoutSession('Tu sesión se cerró automáticamente tras 20 minutos sin actividad.', true);
+      return true;
+    }
+    if (!lastAct) {
+      window.pandaTouchActivity(true);
+    }
+    return false;
+  }
+
+  // Sanitización inmediata al cargar config.js:
+  // 1) Limpia sesiones antiguas sin token firmado (evita desincronización silenciosa 401)
+  // 2) Verifica si ya transcurrieron >20 minutos de inactividad
+  (function bootstrapSessionIntegrity() {
+    const s = readSessionSafe();
+    const tok = window.pandaGetAuthToken();
+    if (s && s.isLoggedIn !== false && !tok) {
+      window.pandaLogoutSession('Por seguridad, inicia sesión nuevamente para sincronizar tu cuenta.', false);
+      return;
+    }
+    if (tok) {
+      if (checkIdleExpiredNow()) return;
+      if (s && s.username && s.isLoggedIn !== false) {
+        lastTracked = {
+          username: String(s.username).trim().toLowerCase(),
+          balance: Number(s.balance || 0),
+          bonusBalance: Number(s.bonusBalance || 0),
+          xp: Number(s.xp || 0)
+        };
+      }
+    }
+  })();
+
+  function onUserActivityEvent() {
+    if (!window.pandaGetAuthToken()) return;
+    if (checkIdleExpiredNow()) return;
+    window.pandaTouchActivity(false);
+  }
+
+  ['pointerdown', 'keydown', 'touchstart', 'click', 'scroll', 'mousemove'].forEach(function (evtName) {
+    window.addEventListener(evtName, onUserActivityEvent, { passive: true });
+  });
+  window.addEventListener('focus', function () { checkIdleExpiredNow(); });
+  document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState === 'visible') checkIdleExpiredNow();
+  });
+  setInterval(checkIdleExpiredNow, 10000);
+
+  // Sincronización entre pestañas si otra pestaña cerró sesión
+  window.addEventListener('storage', function (e) {
+    if (e.key === TOKEN_KEY && !e.newValue) {
+      lastTracked = null;
+      if (!isPublicAuthOrLandingPage()) {
+        window.location.href = getPortalRedirectHref();
+      }
+    }
+  });
 
   function applyAuthoritativeBalanceCorrection(data) {
     if (!data || typeof data.balance_diamantes !== 'number') return;
@@ -159,8 +319,7 @@
     const closeAction = function () {
       modal.remove();
       if (redirectOnClose) {
-        const portalHref = window.location.pathname.includes('/juegos/') ? '../../portal_directo.html' : '/portal';
-        window.location.href = portalHref;
+        window.location.href = getPortalRedirectHref();
       }
     };
     if (okBtn) okBtn.onclick = closeAction;
@@ -170,6 +329,7 @@
     const cleanReason = String(motivo || '').trim() || 'Actividad inorgánica / sospechosa';
     try { rawRemoveItem.call(localStorage, TOKEN_KEY); } catch (_) {}
     try { rawRemoveItem.call(localStorage, DIRTY_KEY); } catch (_) {}
+    try { rawRemoveItem.call(localStorage, LAST_ACTIVITY_KEY); } catch (_) {}
     try {
       const cur = readSessionSafe();
       if (cur && typeof cur === 'object') {
@@ -186,30 +346,29 @@
       }
     } catch (_) {}
     lastTracked = null;
+    lastQueuedSig = '';
     try {
       window.dispatchEvent(new CustomEvent('panda:account-blocked', { detail: { motivo: cleanReason } }));
     } catch (_) {}
     window.pandaShowAccountBlockedModal(cleanReason, true);
   };
 
-  let lastTracked = (() => {
-    const s = readSessionSafe();
-    return s && s.username
-      ? { username: String(s.username).toLowerCase(), balance: Number(s.balance || 0), bonusBalance: Number(s.bonusBalance || 0), xp: Number(s.xp || 0) }
-      : null;
-  })();
-
-  let inFlightSync = null;
-  let inFlightSig = null;
-
-  window.pandaSyncBalanceToBackend = async function (stateObj) {
+  // Cola estrictamente secuencial (FIFO) para sincronización de apuestas y premios:
+  // garantiza que la apuesta (-bet) siempre se procese en Neon ANTES que el premio (+win).
+  window.pandaSyncBalanceToBackend = function (stateObj) {
     const s = stateObj || readSessionSafe();
-    if (!s || !s.username || s.isLoggedIn === false) return null;
+    if (!s || !s.username || s.isLoggedIn === false) return Promise.resolve(null);
 
     const cleanUser = String(s.username).trim();
-    if (!cleanUser) return null;
-    // Nunca sincronizar saldo si el username es un correo (esperar a que /user/profile cure el username real)
-    if (cleanUser.includes('@')) return null;
+    if (!cleanUser || cleanUser.includes('@')) return Promise.resolve(null);
+
+    if (!window.pandaGetAuthToken()) {
+      window.pandaLogoutSession('Inicia sesión para guardar tu progreso.', true);
+      return Promise.resolve(null);
+    }
+    if (checkIdleExpiredNow()) {
+      return Promise.resolve(null);
+    }
 
     const payload = {
       username: cleanUser,
@@ -219,13 +378,14 @@
       vip_level: s.vipLevel || 'Panda Bronce',
       email: s.email || '',
       phone: s.phone || '',
-      source: window.location.pathname || ''
+      source: s.source || window.location.pathname || ''
     };
 
     const sig = `${cleanUser.toLowerCase()}|${payload.balance_diamantes}|${payload.balance_bono_diamantes}|${payload.vip_xp}|${payload.vip_level}`;
-    if (inFlightSync && inFlightSig === sig) {
-      return await inFlightSync;
+    if (activeSyncCount > 0 && sig === lastQueuedSig) {
+      return syncQueueChain;
     }
+    lastQueuedSig = sig;
 
     const syncTs = Date.now();
     try {
@@ -237,64 +397,71 @@
         vipLevel: payload.vip_level,
         email: payload.email,
         phone: payload.phone,
+        source: payload.source,
         ts: syncTs
       }));
     } catch (_) {}
 
-    const doPost = async () => {
-      try {
-        const res = await fetch(`${apiBase}/user/sync-balance`, {
-          method: 'POST',
-          headers: window.pandaGetAuthHeaders(),
-          body: JSON.stringify(payload),
-          keepalive: true
-        });
-        const data = await res.json().catch(() => null);
-        if (res.status === 403) {
-          try { rawRemoveItem.call(localStorage, DIRTY_KEY); } catch (_) {}
-          if (data && (data.blocked === true || data.code === 'ACCOUNT_BLOCKED')) {
-            window.pandaHandleAccountBlocked(data.motivo_bloqueo || data.error);
+    activeSyncCount++;
+    syncQueueChain = syncQueueChain
+      .catch(function () { return null; })
+      .then(async function () {
+        const tokenNow = window.pandaGetAuthToken();
+        if (!tokenNow) {
+          activeSyncCount = Math.max(0, activeSyncCount - 1);
+          return null;
+        }
+        try {
+          const res = await fetch(`${apiBase}/user/sync-balance`, {
+            method: 'POST',
+            headers: window.pandaGetAuthHeaders(),
+            body: JSON.stringify(payload),
+            keepalive: true
+          });
+          const data = await res.json().catch(() => null);
+          if (res.status === 401) {
+            window.pandaHandleUnauthorizedResponse(res, data);
             return data;
           }
-          applyAuthoritativeBalanceCorrection(data);
-          return data;
-        }
-        if (res.status === 401) {
-          try { rawRemoveItem.call(localStorage, DIRTY_KEY); } catch (_) {}
-          return data;
-        }
-        if (res.ok) {
-          try {
-            const curDirty = JSON.parse(localStorage.getItem(DIRTY_KEY) || 'null');
-            if (!curDirty || curDirty.ts <= syncTs) {
+          if (res.status === 403) {
+            try { rawRemoveItem.call(localStorage, DIRTY_KEY); } catch (_) {}
+            if (data && (data.blocked === true || data.code === 'ACCOUNT_BLOCKED')) {
+              window.pandaHandleAccountBlocked(data.motivo_bloqueo || data.error);
+              return data;
+            }
+            applyAuthoritativeBalanceCorrection(data);
+            return data;
+          }
+          if (res.ok) {
+            window.pandaTouchActivity(false);
+            try {
+              const curDirty = JSON.parse(localStorage.getItem(DIRTY_KEY) || 'null');
+              if (!curDirty || curDirty.ts <= syncTs) {
+                rawRemoveItem.call(localStorage, DIRTY_KEY);
+              }
+            } catch (_) {
               rawRemoveItem.call(localStorage, DIRTY_KEY);
             }
-          } catch (_) {
-            rawRemoveItem.call(localStorage, DIRTY_KEY);
+            if (data && data.vip_upgraded === true) {
+              applyAuthoritativeBalanceCorrection(data);
+            }
+            return data || { ok: true };
           }
-          if (data && data.vip_upgraded === true) {
-            applyAuthoritativeBalanceCorrection(data);
-          }
-          return data || { ok: true };
+        } catch (_) {
+          // Si falló la red temporalmente, DIRTY_KEY queda intacto para reintentarse en el próximo flush
+        } finally {
+          activeSyncCount = Math.max(0, activeSyncCount - 1);
         }
-      } catch (_) {}
-      return null;
-    };
+        return null;
+      });
 
-    inFlightSig = sig;
-    inFlightSync = doPost();
-    const result = await inFlightSync;
-    if (inFlightSig === sig) {
-      inFlightSync = null;
-      inFlightSig = null;
-    }
-    return result;
+    return syncQueueChain;
   };
 
   window.pandaFlushPendingBalanceSync = async function (username) {
-    if (inFlightSync) {
-      try { await inFlightSync; } catch (_) {}
-    }
+    try {
+      await syncQueueChain;
+    } catch (_) {}
     try {
       const dirty = JSON.parse(localStorage.getItem(DIRTY_KEY) || 'null');
       if (dirty && dirty.username && String(dirty.username).includes('@')) {
@@ -302,7 +469,8 @@
         return;
       }
       if (dirty && dirty.username && (!username || dirty.username.toLowerCase() === String(username).toLowerCase())) {
-        if (Date.now() - (dirty.ts || 0) < 5 * 60 * 1000) {
+        if (Date.now() - (dirty.ts || 0) < 10 * 60 * 1000 && window.pandaGetAuthToken()) {
+          lastQueuedSig = '';
           await window.pandaSyncBalanceToBackend(dirty);
         } else {
           rawRemoveItem.call(localStorage, DIRTY_KEY);
@@ -314,20 +482,35 @@
   window.pandaFetchAndSyncProfile = async function (currentUserState, onUpdatedCallback) {
     const s = currentUserState || readSessionSafe();
     if (!s || !s.username || s.isLoggedIn === false) return null;
+    if (!window.pandaGetAuthToken()) {
+      window.pandaLogoutSession('Inicia sesión para sincronizar tu cuenta.', true);
+      return null;
+    }
+    if (checkIdleExpiredNow()) return null;
 
     await window.pandaFlushPendingBalanceSync(s.username);
 
     try {
       const res = await fetch(`${apiBase}/user/profile?username=${encodeURIComponent(s.username)}&_t=${Date.now()}`, {
+        headers: window.pandaGetAuthHeaders(),
         cache: 'no-store'
       });
-      if (!res.ok) return null;
-      const data = await res.json();
-      if (data && data.esta_bloqueado === true) {
+      const data = await res.json().catch(() => null);
+      if (res.status === 401) {
+        window.pandaHandleUnauthorizedResponse(res, data);
+        return null;
+      }
+      if (res.status === 403 && data && (data.blocked === true || data.code === 'ACCOUNT_BLOCKED')) {
+        window.pandaHandleAccountBlocked(data.motivo_bloqueo || data.error);
+        return null;
+      }
+      if (!res.ok || !data) return null;
+      if (data.esta_bloqueado === true) {
         window.pandaHandleAccountBlocked(data.motivo_bloqueo);
         return null;
       }
-      if (data && typeof data.balance_diamantes === 'number') {
+      if (typeof data.balance_diamantes === 'number') {
+        if (data.id) s.id = data.id;
         if (data.username && String(data.username).trim()) {
           s.username = String(data.username).trim();
         }
@@ -371,10 +554,15 @@
         if (typeof data.weekly_wagered_diamantes === 'number') {
           s.weeklySpent = data.weekly_wagered_diamantes;
         }
-        if (data.email && (!s.email || s.email.endsWith('@pandabet.com') || s.email.split('@').length > 2)) {
-          s.email = data.email;
-        }
-        if (data.phone && !s.phone) s.phone = data.phone;
+        if (data.email) s.email = data.email;
+        if (data.phone) s.phone = data.phone;
+        if (data.full_name) s.fullName = data.full_name;
+        if (data.country) s.country = data.country;
+        if (data.birth_date) s.birthDate = data.birth_date;
+        if (data.avatar_icon) s.avatarIcon = data.avatar_icon;
+        if (data.default_tron_address) s.defaultTronAddress = data.default_tron_address;
+        if (data.exchange_name) s.exchangeName = data.exchange_name;
+        if (data.security_question) s.securityQuestion = data.security_question;
 
         window.__PANDA_APPLYING_BACKEND_SYNC__ = true;
         try {
@@ -398,7 +586,7 @@
     return null;
   };
 
-  // Interceptar localStorage.setItem para sincronizar automáticamente cambios de saldo en juegos/dashboard
+  // Interceptar localStorage.setItem para encolar cambios de saldo en juegos/dashboard
   Storage.prototype.setItem = function (key, value) {
     rawSetItem.call(this, key, value);
     if (this === localStorage && key === SESSION_KEY && !window.__PANDA_APPLYING_BACKEND_SYNC__) {
@@ -426,19 +614,31 @@
     }
   };
 
+  // Si el jugador sale de un juego mientras hay un sync-balance en vuelo,
+  // esperar hasta 1.8s a que termine antes de navegar al Dashboard para nunca perder ganancias.
+  document.addEventListener('click', function (e) {
+    if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    const anchor = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+    if (!anchor) return;
+    if (anchor.target === '_blank' || anchor.hasAttribute('download')) return;
+    const rawHref = anchor.getAttribute('href') || '';
+    if (!rawHref || rawHref.startsWith('#') || rawHref.startsWith('javascript:')) return;
+
+    const hasDirty = Boolean(localStorage.getItem(DIRTY_KEY));
+    if (activeSyncCount > 0 || (window.location.pathname.includes('/juegos/') && hasDirty)) {
+      e.preventDefault();
+      const dest = anchor.href;
+      Promise.race([
+        window.pandaFlushPendingBalanceSync(),
+        new Promise(function (resolve) { setTimeout(resolve, 1800); })
+      ]).finally(function () {
+        window.location.href = dest;
+      });
+    }
+  }, false);
+
   // ===========================================================================
   // RUTAS LIMPIAS PROFESIONALES (Clean URLs / Pretty URLs)
-  // ===========================================================================
-  // Oculta las extensiones .html y sufijos _directo en la barra de direcciones del navegador
-  // Convierte:
-  //   /dashboard_directo.html  -> /dashboard
-  //   /portal_directo.html     -> /portal
-  //   /recargar.html           -> /recargar
-  //   /retirar.html            -> /retirar
-  //   /perfil.html             -> /perfil
-  //   /misiones.html           -> /misiones
-  //   /terminos.html           -> /terminos
-  //   /juegos/slots/jugar_slots.html -> /juegos/slots
   // ===========================================================================
   try {
     if (window.location.protocol.startsWith('http')) {
@@ -542,6 +742,14 @@
       playBtn.dataset.mode === 'cashout' ||
       playBtn.dataset.mode === 'cancel'
     ) {
+      return;
+    }
+
+    if (!window.pandaHasValidSession()) {
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
+      window.pandaLogoutSession('Inicia sesión para jugar y guardar tus ganancias.', true);
       return;
     }
 

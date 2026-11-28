@@ -1391,6 +1391,7 @@
           sessionData.xp = typeof data.user.vip_xp === 'number' ? data.user.vip_xp : 0;
           sessionData.cuenta_verificada = Boolean(data.user.cuenta_verificada);
           sessionData.is_verified = Boolean(data.user.cuenta_verificada);
+          sessionData.token = data.token || '';
         }
       } catch (_) {
         showToast('Error de Conexión', 'No se pudo conectar con el servidor para crear tu cuenta. Intenta de nuevo en unos segundos.', 'error');
@@ -1398,6 +1399,7 @@
       }
 
       try { localStorage.removeItem('panda_balance_dirty'); } catch (_) {}
+      try { if (sessionData.token && typeof window.pandaSetAuthToken === 'function') window.pandaSetAuthToken(sessionData.token); } catch (_) {}
       window.__PANDA_APPLYING_BACKEND_SYNC__ = true;
       try {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(sessionData));
@@ -1441,7 +1443,11 @@
         });
         if (!res.ok) {
           const errData = await res.json().catch(() => ({}));
-          showToast('Error al Iniciar Sesión', errData.error || 'Usuario/correo o contraseña incorrectos.', 'error');
+          if (res.status === 403 && (errData.blocked || errData.code === 'ACCOUNT_BLOCKED') && typeof window.pandaShowAccountBlockedModal === 'function') {
+            window.pandaShowAccountBlockedModal(errData.motivo_bloqueo || errData.error, false);
+          } else {
+            showToast('Error al Iniciar Sesión', errData.error || 'Usuario/correo o contraseña incorrectos.', 'error');
+          }
           return;
         }
         const data = await res.json().catch(() => null);
@@ -1462,11 +1468,9 @@
                 country: parsed.country || '',
                 birthDate: parsed.birthDate || '',
                 defaultTronAddress: parsed.defaultTronAddress || '',
+                exchangeName: parsed.exchangeName || 'Binance',
                 avatarIcon: parsed.avatarIcon,
                 favorites: Array.isArray(parsed.favorites) ? parsed.favorites : undefined,
-                weeklySpent: typeof parsed.weeklySpent === 'number' ? parsed.weeklySpent : 0,
-                weeklyBonusClaimed: Boolean(parsed.weeklyBonusClaimed),
-                lastWeeklyReset: parsed.lastWeeklyReset || null,
                 profileCompleted: Boolean(parsed.profileCompleted)
               };
             }
@@ -1474,27 +1478,45 @@
         } catch (_) {}
 
         const vipLvl = data.user.vip_level || 'Panda Bronce';
+        const weeklyClaimIso = data.user.ultimo_bono_semanal_at || null;
+        const isWeeklyClaimed = Boolean(weeklyClaimIso && (Date.now() - new Date(weeklyClaimIso).getTime() < 7 * 24 * 3600 * 1000));
         const sessionData = {
           favorites: ['keys-and-doors', 'panda-crash'],
           ...prevCosmetic,
           id: data.user.id || '',
           isLoggedIn: true,
+          token: data.token || '',
           username: canonicalUser,
+          fullName: data.user.full_name || prevCosmetic.fullName || '',
           email: data.user.email || '',
           phone: data.user.phone || '',
+          country: data.user.country || prevCosmetic.country || '',
+          birthDate: data.user.birth_date || prevCosmetic.birthDate || '',
+          avatarIcon: data.user.avatar_icon || prevCosmetic.avatarIcon || '🐼',
+          defaultTronAddress: data.user.default_tron_address || prevCosmetic.defaultTronAddress || '',
+          exchangeName: data.user.exchange_name || prevCosmetic.exchangeName || 'Binance',
+          securityQuestion: data.user.security_question || '¿Cuál fue el nombre de tu primera mascota?',
           balance: typeof data.user.balance_diamantes === 'number' ? data.user.balance_diamantes : 0,
           bonusBalance: typeof data.user.balance_bono_diamantes === 'number' ? data.user.balance_bono_diamantes : 0,
           freeSpins: typeof data.user.giros_gratis === 'number' ? data.user.giros_gratis : 0,
+          weeklySpent: typeof data.user.weekly_wagered_diamantes === 'number' ? data.user.weekly_wagered_diamantes : 0,
+          ultimo_bono_semanal_at: weeklyClaimIso,
+          weeklyBonusClaimed: isWeeklyClaimed,
           vipLevel: vipLvl,
           xp: typeof data.user.vip_xp === 'number' ? data.user.vip_xp : 0,
           xpTarget: getXpTargetForVip(vipLvl),
           cuenta_verificada: Boolean(data.user.cuenta_verificada),
           is_verified: Boolean(data.user.cuenta_verificada),
           primer_deposito_realizado: Boolean(data.user.primer_deposito_realizado),
-          tiene_recarga_aprobada: Boolean(data.user.tiene_recarga_aprobada)
+          tiene_recarga_aprobada: Boolean(data.user.tiene_recarga_aprobada),
+          ultimo_cofre_abierto_at: data.user.ultimo_cofre_abierto_at || null,
+          lastDailyChestAt: data.user.ultimo_cofre_abierto_at || null,
+          ultima_ruleta_girada_at: data.user.ultima_ruleta_girada_at || null,
+          lastRouletteSpinAt: data.user.ultima_ruleta_girada_at || null
         };
 
         try { localStorage.removeItem('panda_balance_dirty'); } catch (_) {}
+        try { if (data.token && typeof window.pandaSetAuthToken === 'function') window.pandaSetAuthToken(data.token); } catch (_) {}
         window.__PANDA_APPLYING_BACKEND_SYNC__ = true;
         try {
           localStorage.setItem(STORAGE_KEY, JSON.stringify(sessionData));
@@ -1949,6 +1971,16 @@
       }
       requestAnimationFrame(loop);
     }
+
+    // Mostrar aviso si la sesión anterior expiró o se cerró tras 20 minutos sin actividad
+    try {
+      const logoutNotice = sessionStorage.getItem('panda_logout_notice');
+      if (logoutNotice) {
+        sessionStorage.removeItem('panda_logout_notice');
+        openAuthModal('login');
+        setTimeout(() => showToast('Sesión Finalizada', logoutNotice, 'error'), 180);
+      }
+    } catch (_) {}
   </script>
 </body>
 </html>

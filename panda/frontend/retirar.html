@@ -1400,10 +1400,10 @@
         ? 'http://localhost:8085/api/v1'
         : '/api/v1');
 
-    // 1. Cargar estado de sesión del usuario
+    // 1. Cargar estado de sesión del usuario (requiere sesión autenticada válida)
     let userState = {
-      isLoggedIn: true,
-      username: 'PandaMaster_99',
+      isLoggedIn: false,
+      username: 'Invitado',
       balance: 0,
       bonusBalance: 0,
       freeSpins: 0,
@@ -1414,6 +1414,10 @@
       is_verified: false
     };
 
+    if (typeof window.pandaHasValidSession === 'function' && !window.pandaHasValidSession()) {
+      window.pandaLogoutSession('Inicia sesión para gestionar retiros de tu cuenta.', true);
+    }
+
     try {
       const saved = localStorage.getItem(storageKey);
       if (saved) {
@@ -1421,42 +1425,15 @@
         userState = { ...userState, ...parsed };
       }
     } catch (e) {
-      console.log('Using default mock state');
+      console.log('Using default guest state');
     }
 
     async function syncBackendProfile() {
       if (!userState || !userState.username || userState.isLoggedIn === false) return;
       try {
-        if (typeof window.pandaFlushPendingBalanceSync === 'function') {
-          await window.pandaFlushPendingBalanceSync(userState.username);
-        }
-        const res = await fetch(`${API_BASE}/user/profile?username=${encodeURIComponent(userState.username)}&_t=${Date.now()}`, { cache: 'no-store' });
-        if (res.ok) {
-          const data = await res.json();
-          if (data && typeof data.balance_diamantes === 'number') {
-            userState.balance = data.balance_diamantes;
-            if (typeof data.cuenta_verificada !== 'undefined') {
-              userState.cuenta_verificada = Boolean(data.cuenta_verificada);
-              userState.is_verified = Boolean(data.cuenta_verificada);
-            }
-            if (typeof data.primer_deposito_realizado !== 'undefined') {
-              userState.primer_deposito_realizado = Boolean(data.primer_deposito_realizado);
-            }
-            if (typeof data.tiene_recarga_aprobada !== 'undefined') {
-              userState.tiene_recarga_aprobada = Boolean(data.tiene_recarga_aprobada);
-            }
-            if (data.email && !userState.email) userState.email = data.email;
-            if (data.phone && !userState.phone) userState.phone = data.phone;
-            if (data.full_name && !userState.fullName) userState.fullName = data.full_name;
-            window.__PANDA_APPLYING_BACKEND_SYNC__ = true;
-            try {
-              localStorage.setItem(storageKey, JSON.stringify(userState));
-            } finally {
-              window.__PANDA_APPLYING_BACKEND_SYNC__ = false;
-            }
-            if (typeof populateProfileFields === 'function') {
-              populateProfileFields();
-            }
+        if (typeof window.pandaFetchAndSyncProfile === 'function') {
+          await window.pandaFetchAndSyncProfile(userState, () => {
+            if (typeof populateProfileFields === 'function') populateProfileFields();
             const topNavEl = document.getElementById('topNavDiamonds');
             if (topNavEl) topNavEl.textContent = userState.balance.toLocaleString('en-US') + ' 💎';
             const availEl = document.getElementById('availableDiamondsDisplay');
@@ -1464,7 +1441,8 @@
             const maxUsdtEl = document.getElementById('maxUsdtAvailable');
             if (maxUsdtEl) maxUsdtEl.textContent = '≈ ' + (userState.balance / DIAMOND_RATE).toFixed(2) + ' USDT';
             renderVerificationStatus();
-          }
+          });
+          return;
         }
       } catch (_) {}
     }

@@ -963,13 +963,13 @@
         : '/api/v1');
 
     let userState = {
-      id: 'usr_849201',
-      isLoggedIn: true,
-      username: 'PandaMaster_99',
+      id: '',
+      isLoggedIn: false,
+      username: 'Invitado',
       fullName: '',
-      email: 'pandamaster_99@pandabet.com',
-      phone: '+34 612 000000',
-      country: 'ES',
+      email: '',
+      phone: '',
+      country: 'VE',
       birthDate: '1998-05-15',
       avatarIcon: '🐼',
       defaultTronAddress: '',
@@ -985,6 +985,11 @@
       cuenta_verificada: false,
       is_verified: false
     };
+
+    // Exigir sesión autenticada válida en Mi Perfil
+    if (typeof window.pandaHasValidSession === 'function' && !window.pandaHasValidSession()) {
+      window.pandaLogoutSession('Inicia sesión para acceder y guardar cambios en tu perfil.', true);
+    }
 
     // Cargar estado desde localStorage
     try {
@@ -1092,11 +1097,21 @@
       });
     }
 
-    // Selector de Avatar
+    // Selector de Avatar (guardado en local + servidor)
     document.querySelectorAll('.avatar-opt-btn').forEach(btn => {
-      btn.addEventListener('click', () => {
+      btn.addEventListener('click', async () => {
         userState.avatarIcon = btn.getAttribute('data-avatar');
-        saveUserState();
+        window.__PANDA_APPLYING_BACKEND_SYNC__ = true;
+        try { saveUserState(); } finally { window.__PANDA_APPLYING_BACKEND_SYNC__ = false; }
+        try {
+          const res = await fetch(`${API_BASE}/user/profile`, {
+            method: 'PUT',
+            headers: window.pandaGetAuthHeaders ? window.pandaGetAuthHeaders() : { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ avatar_icon: userState.avatarIcon })
+          });
+          const data = await res.json().catch(() => null);
+          if (window.pandaHandleUnauthorizedResponse && window.pandaHandleUnauthorizedResponse(res, data)) return;
+        } catch (_) {}
         showToast('Avatar Actualizado', `Has seleccionado el icono ${userState.avatarIcon} para tu perfil.`);
       });
     });
@@ -1126,7 +1141,7 @@
     document.getElementById('tabBtnWallet')?.addEventListener('click', () => switchProfileTab('wallet'));
     document.getElementById('tabBtnSecurity')?.addEventListener('click', () => switchProfileTab('security'));
 
-    // Guardar Datos Personales
+    // Guardar Datos Personales (autoritativo en servidor)
     document.getElementById('formPersonalData').addEventListener('submit', async (e) => {
       e.preventDefault();
       const newUsername = document.getElementById('inputUsername').value.trim();
@@ -1142,32 +1157,43 @@
       }
 
       const oldUsername = userState.username;
-      userState.username = newUsername;
-      userState.fullName = newFullName;
-      userState.email = newEmail;
-      userState.phone = newPhone;
-      userState.country = newCountry;
-      userState.birthDate = newBirthDate;
-      userState.profileCompleted = true;
-
-      saveUserState();
-
       try {
-        await fetch(`${API_BASE}/user/profile`, {
+        const res = await fetch(`${API_BASE}/user/profile`, {
           method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
+          headers: window.pandaGetAuthHeaders ? window.pandaGetAuthHeaders() : { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             old_username: oldUsername,
             username: newUsername,
             full_name: newFullName,
             email: newEmail,
             phone: newPhone,
-            country: newCountry
+            country: newCountry,
+            birth_date: newBirthDate
           })
         });
-      } catch (_) {}
-
-      showToast('Perfil Actualizado', 'Tus datos personales se han guardado correctamente.');
+        const data = await res.json().catch(() => null);
+        if (window.pandaHandleUnauthorizedResponse && window.pandaHandleUnauthorizedResponse(res, data)) return;
+        if (!res.ok) {
+          showToast('Error al Guardar', (data && data.error) || 'No se pudieron actualizar tus datos personales.', true);
+          return;
+        }
+        userState.username = (data && data.username) || newUsername;
+        userState.fullName = newFullName;
+        userState.email = newEmail;
+        userState.phone = newPhone;
+        userState.country = newCountry;
+        userState.birthDate = newBirthDate;
+        userState.profileCompleted = true;
+        if (data && data.token) {
+          userState.token = data.token;
+          if (typeof window.pandaSetAuthToken === 'function') window.pandaSetAuthToken(data.token);
+        }
+        window.__PANDA_APPLYING_BACKEND_SYNC__ = true;
+        try { saveUserState(); } finally { window.__PANDA_APPLYING_BACKEND_SYNC__ = false; }
+        showToast('Perfil Actualizado', 'Tus datos personales se han guardado correctamente en el servidor.');
+      } catch (_) {
+        showToast('Error de Conexión', 'No se pudo conectar con el servidor para guardar los cambios.', true);
+      }
     });
 
     // Validación en vivo de dirección TRC-20
@@ -1193,24 +1219,44 @@
 
     inputTronAddress.addEventListener('input', validateTronInput);
 
-    // Guardar Billetera Predeterminada TRC-20
-    document.getElementById('formWalletData').addEventListener('submit', (e) => {
+    // Guardar Billetera Predeterminada TRC-20 (sincronizada en servidor)
+    document.getElementById('formWalletData').addEventListener('submit', async (e) => {
       e.preventDefault();
       const addr = inputTronAddress.value.trim();
       if (addr && (!addr.startsWith('T') || addr.length !== 34)) {
         showToast('Dirección Inválida', 'Ingresa una dirección TRC-20 válida (comienza con T y tiene 34 caracteres).', true);
         return;
       }
-
-      userState.defaultTronAddress = addr;
-      userState.exchangeName = document.getElementById('inputExchangeName').value;
-      saveUserState();
-      showToast('Billetera de Retiros Guardada', 'Tu Billetera de Retiros (Red TRC-20) se autocompletará automáticamente al retirar.');
+      const exch = document.getElementById('inputExchangeName').value;
+      try {
+        const res = await fetch(`${API_BASE}/user/profile`, {
+          method: 'PUT',
+          headers: window.pandaGetAuthHeaders ? window.pandaGetAuthHeaders() : { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            default_tron_address: addr,
+            exchange_name: exch
+          })
+        });
+        const data = await res.json().catch(() => null);
+        if (window.pandaHandleUnauthorizedResponse && window.pandaHandleUnauthorizedResponse(res, data)) return;
+        if (!res.ok) {
+          showToast('Error al Guardar', (data && data.error) || 'No se pudo guardar la billetera.', true);
+          return;
+        }
+        userState.defaultTronAddress = addr;
+        userState.exchangeName = exch;
+        window.__PANDA_APPLYING_BACKEND_SYNC__ = true;
+        try { saveUserState(); } finally { window.__PANDA_APPLYING_BACKEND_SYNC__ = false; }
+        showToast('Billetera de Retiros Guardada', 'Tu Billetera de Retiros (Red TRC-20) quedó guardada en tu cuenta.');
+      } catch (_) {
+        showToast('Error de Conexión', 'No se pudo conectar con el servidor.', true);
+      }
     });
 
-    // Actualizar Contraseña
-    document.getElementById('formSecurityData').addEventListener('submit', (e) => {
+    // Actualizar Contraseña en el Servidor
+    document.getElementById('formSecurityData').addEventListener('submit', async (e) => {
       e.preventDefault();
+      const currentPass = document.getElementById('inputCurrentPass')?.value || '';
       const newPass = document.getElementById('inputNewPass').value;
       const confirmPass = document.getElementById('inputConfirmPass').value;
 
@@ -1223,8 +1269,26 @@
         return;
       }
 
-      document.getElementById('formSecurityData').reset();
-      showToast('Contraseña Actualizada', 'Tu contraseña de acceso ha sido actualizada con éxito.');
+      try {
+        const res = await fetch(`${API_BASE}/user/change-password`, {
+          method: 'POST',
+          headers: window.pandaGetAuthHeaders ? window.pandaGetAuthHeaders() : { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            current_password: currentPass,
+            new_password: newPass
+          })
+        });
+        const data = await res.json().catch(() => null);
+        if (window.pandaHandleUnauthorizedResponse && window.pandaHandleUnauthorizedResponse(res, data)) return;
+        if (!res.ok) {
+          showToast('Error al Actualizar', (data && data.error) || 'No se pudo actualizar la contraseña.', true);
+          return;
+        }
+        document.getElementById('formSecurityData').reset();
+        showToast('Contraseña Actualizada', 'Tu contraseña de acceso ha sido actualizada en el servidor con éxito.');
+      } catch (_) {
+        showToast('Error de Conexión', 'No se pudo conectar con el servidor para cambiar la contraseña.', true);
+      }
     });
 
     // Guardar / Actualizar Pregunta de Seguridad desde el Perfil

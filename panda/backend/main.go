@@ -23,11 +23,13 @@ import (
 )
 
 // Constante de economía del juego
-const DiamondRate = 10                 // 1 USDT = 10 Diamantes 💎
-const VerificationFeeDiamonds = 100    // Costo de verificación (100 💎 = 10 USDT)
-const SurveyRewardDiamonds int64 = 50  // Recompensa fija de encuesta diaria en servidor
-const MaxSyncWinMultiplier int64 = 1000 // Multiplicador máximo por apuesta en sync-balance (Panda Creadores)
-const MaxSingleSyncWin int64 = 100000   // Tope máximo de ganancia neta por sincronización (Panda Creadores)
+const DiamondRate = 10                        // 1 USDT = 10 Diamantes 💎
+const VerificationFeeDiamonds = 100           // Costo de verificación (100 💎 = 10 USDT)
+const SurveyRewardDiamonds int64 = 50         // Recompensa fija de encuesta diaria en servidor
+const MaxSyncWinMultiplier int64 = 1200       // Multiplicador máximo por apuesta en sync-balance (Panda Creadores)
+const MaxSingleSyncWin int64 = 50000000       // Tope máximo de ganancia neta por sincronización (Panda Creadores)
+const MaxActiveBetPool int64 = 50000000       // Tope máximo de apuestas acumuladas en curso
+const SessionIdleTimeout = 20 * time.Minute   // Cierre automático de sesión tras 20 minutos sin actividad
 
 // -----------------------------------------------------------------------------
 // CLIENTE NEON SERVERLESS HTTP SQL API (Puerto 443 / HTTPS Nativo)
@@ -129,8 +131,14 @@ func (n *NeonClient) Exec(sqlText string, params ...any) error {
 type User struct {
 	ID                     string     `json:"id"`
 	Username               string     `json:"username"`
+	FullName               string     `json:"full_name,omitempty"`
 	Email                  string     `json:"email"`
 	Phone                  string     `json:"phone,omitempty"`
+	Country                string     `json:"country,omitempty"`
+	BirthDate              string     `json:"birth_date,omitempty"`
+	AvatarIcon             string     `json:"avatar_icon,omitempty"`
+	DefaultTronAddress     string     `json:"default_tron_address,omitempty"`
+	ExchangeName           string     `json:"exchange_name,omitempty"`
 	PasswordHash           string     `json:"-"`
 	SecurityQuestion       string     `json:"security_question,omitempty"`
 	SecurityAnswerHash     string     `json:"-"`
@@ -152,7 +160,9 @@ type User struct {
 	UltimoBonoSemanalAt    *time.Time `json:"ultimo_bono_semanal_at,omitempty"`
 	WeeklyWageredDiamantes int64      `json:"weekly_wagered_diamantes"`
 	ActiveBetPool          int64      `json:"-"`
+	LastBetAmount          int64      `json:"-"`
 	LastBetAt              *time.Time `json:"-"`
+	LastActivityAt         *time.Time `json:"-"`
 	EstaBloqueado          bool       `json:"esta_bloqueado"`
 	MotivoBloqueo          string     `json:"motivo_bloqueo,omitempty"`
 	BloqueadoAt            *time.Time `json:"bloqueado_at,omitempty"`
@@ -259,10 +269,18 @@ func initDatabase() {
 		`ALTER TABLE depositos ADD COLUMN IF NOT EXISTS tipo VARCHAR(30) DEFAULT 'RECARGA'`,
 		`ALTER TABLE users ADD COLUMN IF NOT EXISTS primer_deposito_realizado BOOLEAN DEFAULT FALSE`,
 		`ALTER TABLE wallets ADD COLUMN IF NOT EXISTS active_bet_pool BIGINT NOT NULL DEFAULT 0`,
+		`ALTER TABLE wallets ADD COLUMN IF NOT EXISTS last_bet_amount BIGINT NOT NULL DEFAULT 0`,
 		`ALTER TABLE wallets ADD COLUMN IF NOT EXISTS last_bet_at TIMESTAMPTZ NULL`,
 		`ALTER TABLE wallets ADD COLUMN IF NOT EXISTS weekly_wagered_diamantes BIGINT NOT NULL DEFAULT 0`,
 		`ALTER TABLE users ADD COLUMN IF NOT EXISTS ultima_ruleta_girada_at TIMESTAMPTZ NULL`,
 		`ALTER TABLE users ADD COLUMN IF NOT EXISTS ultimo_bono_semanal_at TIMESTAMPTZ NULL`,
+		`ALTER TABLE users ADD COLUMN IF NOT EXISTS last_activity_at TIMESTAMPTZ DEFAULT NOW()`,
+		`ALTER TABLE users ADD COLUMN IF NOT EXISTS full_name VARCHAR(150) DEFAULT ''`,
+		`ALTER TABLE users ADD COLUMN IF NOT EXISTS country VARCHAR(80) DEFAULT ''`,
+		`ALTER TABLE users ADD COLUMN IF NOT EXISTS birth_date VARCHAR(30) DEFAULT ''`,
+		`ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_icon VARCHAR(30) DEFAULT '🐼'`,
+		`ALTER TABLE users ADD COLUMN IF NOT EXISTS default_tron_address VARCHAR(80) DEFAULT ''`,
+		`ALTER TABLE users ADD COLUMN IF NOT EXISTS exchange_name VARCHAR(80) DEFAULT ''`,
 		`ALTER TABLE users ADD COLUMN IF NOT EXISTS esta_bloqueado BOOLEAN NOT NULL DEFAULT FALSE`,
 		`ALTER TABLE users ADD COLUMN IF NOT EXISTS motivo_bloqueo TEXT DEFAULT ''`,
 		`ALTER TABLE users ADD COLUMN IF NOT EXISTS bloqueado_at TIMESTAMPTZ NULL`,
@@ -323,6 +341,7 @@ func initStore() {
 		BalanceDiamantes:     15000,
 		BalanceBonoDiamantes: 30000,
 		GirosGratis:          150,
+		LastActivityAt:       &now,
 		CreatedAt:            time.Now(),
 	}
 }
@@ -364,13 +383,23 @@ func getSessionSigningSecret() []byte {
 	return sum[:]
 }
 
+func getSessionIdleTimeout() time.Duration {
+	if raw := strings.TrimSpace(os.Getenv("SESSION_IDLE_SECONDS")); raw != "" {
+		var sec int64
+		if _, err := fmt.Sscanf(raw, "%d", &sec); err == nil && sec > 0 {
+			return time.Duration(sec) * time.Second
+		}
+	}
+	return SessionIdleTimeout
+}
+
 func generateSessionToken(userID, username string) string {
 	now := time.Now().Unix()
 	claims := SessionClaims{
 		UID:      strings.TrimSpace(userID),
 		Username: strings.TrimSpace(username),
 		IAT:      now,
-		EXP:      now + 30*24*3600,
+		EXP:      now + 24*3600,
 	}
 	rawJSON, _ := json.Marshal(claims)
 	payloadB64 := base64.RawURLEncoding.EncodeToString(rawJSON)
@@ -521,6 +550,107 @@ func checkUserBlocked(userID, username string) (bool, string) {
 	return false, ""
 }
 
+func touchUserActivity(userID, username string) {
+	now := time.Now()
+	cleanID := strings.TrimSpace(userID)
+	cleanUser := strings.TrimSpace(username)
+	if neon != nil {
+		if cleanID != "" {
+			_ = neon.Exec(`UPDATE users SET last_activity_at = NOW() WHERE id = $1::uuid`, cleanID)
+		} else if cleanUser != "" {
+			_ = neon.Exec(`UPDATE users SET last_activity_at = NOW() WHERE LOWER(TRIM(username)) = LOWER(TRIM($1))`, cleanUser)
+		}
+		return
+	}
+	lowerKey := strings.ToLower(cleanUser)
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	for _, u := range store.users {
+		if (cleanID != "" && u.ID == cleanID) || (lowerKey != "" && strings.ToLower(strings.TrimSpace(u.Username)) == lowerKey) {
+			u.LastActivityAt = &now
+			return
+		}
+	}
+}
+
+func checkAndTouchUserSession(claims *SessionClaims) (blocked bool, motivo string, idleExpired bool) {
+	if claims == nil {
+		return false, "", true
+	}
+	cleanID := strings.TrimSpace(claims.UID)
+	cleanUser := strings.TrimSpace(claims.Username)
+	idleLimit := getSessionIdleTimeout()
+	iatTime := time.Unix(claims.IAT, 0)
+
+	if neon != nil {
+		row, err := neon.QueryRow(`
+			SELECT id::text,
+			       COALESCE(esta_bloqueado, false) as esta_bloqueado,
+			       COALESCE(motivo_bloqueo, '') as motivo_bloqueo,
+			       last_activity_at
+			FROM users
+			WHERE ($1::text != '' AND id::text = $1)
+			   OR ($2::text != '' AND (LOWER(TRIM(username)) = LOWER(TRIM($2)) OR LOWER(TRIM(COALESCE(email, ''))) = LOWER(TRIM($2))))
+			ORDER BY ($1::text != '' AND id::text = $1) DESC
+			LIMIT 1
+		`, cleanID, cleanUser)
+		if err != nil || row == nil {
+			return false, "", false
+		}
+		isBlocked := false
+		if v, ok := row["esta_bloqueado"].(bool); ok {
+			isBlocked = v
+		} else if strings.EqualFold(strings.TrimSpace(fmt.Sprintf("%v", row["esta_bloqueado"])), "true") {
+			isBlocked = true
+		}
+		if isBlocked {
+			rawM := ""
+			if row["motivo_bloqueo"] != nil {
+				rawM = fmt.Sprintf("%v", row["motivo_bloqueo"])
+			}
+			return true, sanitizeBlockReason(rawM), false
+		}
+
+		lastAct := parseNeonTime(row["last_activity_at"])
+		effectiveLast := iatTime
+		if lastAct != nil && lastAct.After(effectiveLast) {
+			effectiveLast = *lastAct
+		}
+		if !effectiveLast.IsZero() && time.Since(effectiveLast) > idleLimit {
+			return false, "", true
+		}
+
+		resolvedID := fmt.Sprintf("%v", row["id"])
+		if resolvedID != "" && resolvedID != "<nil>" {
+			_ = neon.Exec(`UPDATE users SET last_activity_at = NOW() WHERE id = $1::uuid`, resolvedID)
+		}
+		return false, "", false
+	}
+
+	lowerKey := strings.ToLower(cleanUser)
+	now := time.Now()
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	for _, u := range store.users {
+		if (cleanID != "" && u.ID == cleanID) ||
+			(lowerKey != "" && (strings.ToLower(strings.TrimSpace(u.Username)) == lowerKey || strings.ToLower(strings.TrimSpace(u.Email)) == lowerKey)) {
+			if u.EstaBloqueado {
+				return true, sanitizeBlockReason(u.MotivoBloqueo), false
+			}
+			effectiveLast := iatTime
+			if u.LastActivityAt != nil && u.LastActivityAt.After(effectiveLast) {
+				effectiveLast = *u.LastActivityAt
+			}
+			if !effectiveLast.IsZero() && now.Sub(effectiveLast) > idleLimit {
+				return false, "", true
+			}
+			u.LastActivityAt = &now
+			return false, "", false
+		}
+	}
+	return false, "", false
+}
+
 func writeAccountBlocked(w http.ResponseWriter, motivo string) {
 	clean := sanitizeBlockReason(motivo)
 	writeJSON(w, http.StatusForbidden, map[string]any{
@@ -528,6 +658,14 @@ func writeAccountBlocked(w http.ResponseWriter, motivo string) {
 		"code":           "ACCOUNT_BLOCKED",
 		"blocked":        true,
 		"motivo_bloqueo": clean,
+	})
+}
+
+func writeSessionIdleExpired(w http.ResponseWriter) {
+	writeJSON(w, http.StatusUnauthorized, map[string]any{
+		"error":         "Tu sesión se cerró automáticamente tras 20 minutos sin actividad. Inicia sesión nuevamente.",
+		"auth_required": true,
+		"code":          "SESSION_IDLE_EXPIRED",
 	})
 }
 
@@ -561,9 +699,14 @@ func requireUserSession(w http.ResponseWriter, r *http.Request, requestedUsernam
 		})
 		return nil, false
 	}
-	if blocked, motivo := checkUserBlocked(claims.UID, claims.Username); blocked {
+	blocked, motivo, idleExpired := checkAndTouchUserSession(claims)
+	if blocked {
 		logBalanceAudit(claims.UID, claims.Username, "BLOCKED_SUSPENDED", 0, 0, 0, getClientIP(r), "Solicitud rechazada en "+r.URL.Path+" (cuenta bloqueada: "+motivo+")")
 		writeAccountBlocked(w, motivo)
+		return nil, false
+	}
+	if idleExpired {
+		writeSessionIdleExpired(w)
 		return nil, false
 	}
 	return claims, true
@@ -798,6 +941,9 @@ func handleRegister(w http.ResponseWriter, r *http.Request) {
 			VALUES ($1::uuid, 0, 0, 0)
 		`, newID)
 
+		now := time.Now()
+		_ = neon.Exec(`UPDATE users SET last_activity_at = NOW() WHERE id = $1::uuid`, newID)
+
 		user := &User{
 			ID:                   newID,
 			Username:             req.Username,
@@ -809,7 +955,8 @@ func handleRegister(w http.ResponseWriter, r *http.Request) {
 			BalanceDiamantes:     0,
 			BalanceBonoDiamantes: 0,
 			GirosGratis:          0,
-			CreatedAt:            time.Now(),
+			LastActivityAt:       &now,
+			CreatedAt:            now,
 		}
 
 		store.mu.Lock()
@@ -841,6 +988,7 @@ func handleRegister(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	now := time.Now()
 	newUser := &User{
 		ID:                   fmt.Sprintf("usr_%d", time.Now().UnixNano()%1000000),
 		Username:             req.Username,
@@ -853,7 +1001,8 @@ func handleRegister(w http.ResponseWriter, r *http.Request) {
 		BalanceDiamantes:     0,
 		BalanceBonoDiamantes: 0,
 		GirosGratis:          0,
-		CreatedAt:            time.Now(),
+		LastActivityAt:       &now,
+		CreatedAt:            now,
 	}
 
 	store.users[key] = newUser
@@ -896,7 +1045,14 @@ func handleLogin(w http.ResponseWriter, r *http.Request) {
 	// --- 1. MODO NEON SERVERLESS API ---
 	if neon != nil {
 		rows, err := neon.Query(`
-			SELECT u.id::text, u.username, COALESCE(u.email, '') as email, COALESCE(u.phone, '') as phone, u.password_hash,
+			SELECT u.id::text, u.username, COALESCE(u.full_name, '') as full_name,
+			       COALESCE(u.email, '') as email, COALESCE(u.phone, '') as phone,
+			       COALESCE(u.country, '') as country, COALESCE(u.birth_date, '') as birth_date,
+			       COALESCE(u.avatar_icon, '🐼') as avatar_icon,
+			       COALESCE(u.default_tron_address, '') as default_tron_address,
+			       COALESCE(u.exchange_name, '') as exchange_name,
+			       COALESCE(u.security_question, '') as security_question,
+			       u.password_hash,
 			       u.cuenta_verificada, u.fecha_verificacion, COALESCE(u.tx_hash_verificacion, '') as tx_hash_verificacion,
 			       COALESCE(u.metodo_pago_verificacion, '') as metodo_pago_verificacion,
 			       u.vip_level, u.vip_xp, COALESCE(w.balance_diamantes, 0)::bigint as balance_diamantes,
@@ -951,6 +1107,8 @@ func handleLogin(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		touchUserActivity(user.ID, user.Username)
+
 		writeJSON(w, http.StatusOK, map[string]any{
 			"message": "Inicio de sesión exitoso",
 			"user":    user,
@@ -960,7 +1118,7 @@ func handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// --- 2. FALLBACK EN MEMORIA ---
-	store.mu.RLock()
+	store.mu.Lock()
 	user, exists := store.users[key]
 	if !exists {
 		for _, candidate := range store.users {
@@ -971,24 +1129,29 @@ func handleLogin(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	store.mu.RUnlock()
-
 	if !exists {
+		store.mu.Unlock()
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "No encontramos una cuenta con ese usuario o correo electrónico"})
 		return
 	}
-
 	if hashPassword(req.Password) != user.PasswordHash {
+		store.mu.Unlock()
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "Contraseña incorrecta"})
 		return
 	}
-
 	if user.EstaBloqueado {
 		motivo := sanitizeBlockReason(user.MotivoBloqueo)
-		logBalanceAudit(user.ID, user.Username, "BLOCKED_LOGIN", 0, user.BalanceDiamantes, user.BalanceDiamantes, getClientIP(r), "Intento de login en cuenta bloqueada: "+motivo)
+		bal := user.BalanceDiamantes
+		uid := user.ID
+		uname := user.Username
+		store.mu.Unlock()
+		logBalanceAudit(uid, uname, "BLOCKED_LOGIN", 0, bal, bal, getClientIP(r), "Intento de login en cuenta bloqueada: "+motivo)
 		writeAccountBlocked(w, motivo)
 		return
 	}
+	nowLogin := time.Now()
+	user.LastActivityAt = &nowLogin
+	store.mu.Unlock()
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"message": "Inicio de sesión exitoso",
@@ -1074,6 +1237,17 @@ func ensureNeonUserAndWallet(username, email, phone string) (string, error) {
 	return uid, nil
 }
 
+func parseOptString(val any) string {
+	if val == nil {
+		return ""
+	}
+	s := strings.TrimSpace(fmt.Sprintf("%v", val))
+	if s == "<nil>" {
+		return ""
+	}
+	return s
+}
+
 func parseUserFromRow(row map[string]any) *User {
 	balance := parseNumber(row["balance_diamantes"])
 	bonus := parseNumber(row["balance_bono_diamantes"])
@@ -1099,23 +1273,24 @@ func parseUserFromRow(row map[string]any) *User {
 	if v, ok := row["esta_bloqueado"].(bool); ok {
 		estaBloqueado = v
 	}
-	motivoBloqueo := ""
-	if row["motivo_bloqueo"] != nil {
-		rawM := strings.TrimSpace(fmt.Sprintf("%v", row["motivo_bloqueo"]))
-		if rawM != "" && rawM != "<nil>" {
-			motivoBloqueo = rawM
-		}
-	}
+	motivoBloqueo := parseOptString(row["motivo_bloqueo"])
 
 	return &User{
-		ID:                      fmt.Sprintf("%v", row["id"]),
-		Username:                fmt.Sprintf("%v", row["username"]),
-		Email:                   fmt.Sprintf("%v", row["email"]),
-		Phone:                   fmt.Sprintf("%v", row["phone"]),
+		ID:                      parseOptString(row["id"]),
+		Username:                parseOptString(row["username"]),
+		FullName:                parseOptString(row["full_name"]),
+		Email:                   parseOptString(row["email"]),
+		Phone:                   parseOptString(row["phone"]),
+		Country:                 parseOptString(row["country"]),
+		BirthDate:               parseOptString(row["birth_date"]),
+		AvatarIcon:              parseOptString(row["avatar_icon"]),
+		DefaultTronAddress:      parseOptString(row["default_tron_address"]),
+		ExchangeName:            parseOptString(row["exchange_name"]),
+		SecurityQuestion:        parseOptString(row["security_question"]),
 		CuentaVerificada:        isVerified,
 		PrimerDepositoRealizado: primerDep,
 		TieneRecargaAprobada:    tieneRecarga,
-		VIPLevel:                fmt.Sprintf("%v", row["vip_level"]),
+		VIPLevel:                parseOptString(row["vip_level"]),
 		VIPXP:                   xp,
 		BalanceDiamantes:        balance,
 		BalanceBonoDiamantes:    bonus,
@@ -1132,13 +1307,286 @@ func parseUserFromRow(row map[string]any) *User {
 }
 
 // -----------------------------------------------------------------------------
-// PERFIL DE USUARIO
+// PERFIL DE USUARIO (GET & PUT) + CAMBIO DE CONTRASEÑA
 // -----------------------------------------------------------------------------
+
+type UpdateProfileRequest struct {
+	OldUsername        string  `json:"old_username,omitempty"`
+	Username           *string `json:"username,omitempty"`
+	FullName           *string `json:"full_name,omitempty"`
+	Email              *string `json:"email,omitempty"`
+	Phone              *string `json:"phone,omitempty"`
+	Country            *string `json:"country,omitempty"`
+	BirthDate          *string `json:"birth_date,omitempty"`
+	AvatarIcon         *string `json:"avatar_icon,omitempty"`
+	DefaultTronAddress *string `json:"default_tron_address,omitempty"`
+	ExchangeName       *string `json:"exchange_name,omitempty"`
+}
 
 func handleProfile(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodOptions {
 		enableCORS(w)
 		return
+	}
+
+	if r.Method == http.MethodPut || r.Method == http.MethodPost {
+		claims, ok := requireUserSession(w, r, "")
+		if !ok {
+			return
+		}
+		var req UpdateProfileRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Formato JSON inválido"})
+			return
+		}
+
+		if neon != nil {
+			curRow, err := neon.QueryRow(`
+				SELECT id::text, username, COALESCE(full_name, '') as full_name,
+				       COALESCE(email, '') as email, COALESCE(phone, '') as phone,
+				       COALESCE(country, '') as country, COALESCE(birth_date, '') as birth_date,
+				       COALESCE(avatar_icon, '🐼') as avatar_icon,
+				       COALESCE(default_tron_address, '') as default_tron_address,
+				       COALESCE(exchange_name, '') as exchange_name
+				FROM users
+				WHERE ($1::text != '' AND id::text = $1) OR LOWER(TRIM(username)) = LOWER(TRIM($2))
+				ORDER BY ($1::text != '' AND id::text = $1) DESC
+				LIMIT 1
+			`, claims.UID, claims.Username)
+			if err != nil || curRow == nil || curRow["id"] == nil {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "Usuario no encontrado"})
+				return
+			}
+
+			userID := parseOptString(curRow["id"])
+			finalUsername := parseOptString(curRow["username"])
+			finalFullName := parseOptString(curRow["full_name"])
+			finalEmail := parseOptString(curRow["email"])
+			finalPhone := parseOptString(curRow["phone"])
+			finalCountry := parseOptString(curRow["country"])
+			finalBirthDate := parseOptString(curRow["birth_date"])
+			finalAvatar := parseOptString(curRow["avatar_icon"])
+			finalTron := parseOptString(curRow["default_tron_address"])
+			finalExchange := parseOptString(curRow["exchange_name"])
+
+			if req.Username != nil {
+				cand := strings.TrimSpace(*req.Username)
+				if cand != "" {
+					if strings.Contains(cand, "@") || len(cand) < 3 {
+						writeJSON(w, http.StatusBadRequest, map[string]string{"error": "El nombre de usuario debe tener al menos 3 caracteres y no contener '@'."})
+						return
+					}
+					if !strings.EqualFold(cand, finalUsername) {
+						dup, dErr := neon.QueryRow(`SELECT id::text FROM users WHERE LOWER(TRIM(username)) = LOWER(TRIM($1)) AND id != $2::uuid LIMIT 1`, cand, userID)
+						if dErr == nil && dup != nil && dup["id"] != nil {
+							writeJSON(w, http.StatusConflict, map[string]string{"error": "Ese nombre de usuario ya está en uso por otro jugador."})
+							return
+						}
+					}
+					finalUsername = cand
+				}
+			}
+			if req.Email != nil {
+				candEmail := strings.ToLower(strings.TrimSpace(*req.Email))
+				if candEmail != "" && !strings.EqualFold(candEmail, finalEmail) {
+					dupE, dErr := neon.QueryRow(`SELECT id::text FROM users WHERE LOWER(TRIM(COALESCE(email, ''))) = $1 AND id != $2::uuid LIMIT 1`, candEmail, userID)
+					if dErr == nil && dupE != nil && dupE["id"] != nil {
+						writeJSON(w, http.StatusConflict, map[string]string{"error": "Ese correo electrónico ya está vinculado a otra cuenta."})
+						return
+					}
+				}
+				finalEmail = candEmail
+			}
+			if req.FullName != nil {
+				finalFullName = strings.TrimSpace(*req.FullName)
+			}
+			if req.Phone != nil {
+				finalPhone = strings.TrimSpace(*req.Phone)
+			}
+			if req.Country != nil {
+				finalCountry = strings.TrimSpace(*req.Country)
+			}
+			if req.BirthDate != nil {
+				finalBirthDate = strings.TrimSpace(*req.BirthDate)
+			}
+			if req.AvatarIcon != nil && strings.TrimSpace(*req.AvatarIcon) != "" {
+				finalAvatar = strings.TrimSpace(*req.AvatarIcon)
+			}
+			if req.DefaultTronAddress != nil {
+				addr := strings.TrimSpace(*req.DefaultTronAddress)
+				if addr != "" && (!strings.HasPrefix(addr, "T") || len(addr) != 34) {
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": "La dirección TRC-20 debe iniciar con 'T' y tener 34 caracteres."})
+					return
+				}
+				finalTron = addr
+			}
+			if req.ExchangeName != nil {
+				finalExchange = strings.TrimSpace(*req.ExchangeName)
+			}
+
+			err = neon.Exec(`
+				UPDATE users
+				SET username = $1,
+				    full_name = $2,
+				    email = NULLIF($3, ''),
+				    phone = NULLIF($4, ''),
+				    country = $5,
+				    birth_date = $6,
+				    avatar_icon = $7,
+				    default_tron_address = $8,
+				    exchange_name = $9,
+				    last_activity_at = NOW(),
+				    updated_at = NOW()
+				WHERE id = $10::uuid
+			`, finalUsername, finalFullName, finalEmail, finalPhone, finalCountry, finalBirthDate, finalAvatar, finalTron, finalExchange, userID)
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "No se pudo actualizar el perfil: " + err.Error()})
+				return
+			}
+
+			if !strings.EqualFold(finalUsername, claims.Username) {
+				_ = neon.Exec(`UPDATE depositos SET username = $1 WHERE user_id = $2::uuid`, finalUsername, userID)
+				_ = neon.Exec(`UPDATE respuestas_encuestas SET username = $1 WHERE user_id = $2::uuid`, finalUsername, userID)
+			}
+
+			newToken := generateSessionToken(userID, finalUsername)
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":                   true,
+				"message":              "Perfil actualizado correctamente",
+				"username":             finalUsername,
+				"full_name":            finalFullName,
+				"email":                finalEmail,
+				"phone":                finalPhone,
+				"country":              finalCountry,
+				"birth_date":           finalBirthDate,
+				"avatar_icon":          finalAvatar,
+				"default_tron_address": finalTron,
+				"exchange_name":        finalExchange,
+				"token":                newToken,
+			})
+			return
+		}
+
+		// Modo Memoria
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		oldKey := strings.ToLower(strings.TrimSpace(claims.Username))
+		user, exists := store.users[oldKey]
+		if !exists {
+			for k, candidate := range store.users {
+				if candidate.ID == claims.UID {
+					user = candidate
+					oldKey = k
+					exists = true
+					break
+				}
+			}
+		}
+		if !exists {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "Usuario no encontrado"})
+			return
+		}
+
+		if req.Username != nil {
+			cand := strings.TrimSpace(*req.Username)
+			if cand != "" {
+				if strings.Contains(cand, "@") || len(cand) < 3 {
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": "El nombre de usuario debe tener al menos 3 caracteres y no contener '@'."})
+					return
+				}
+				newKey := strings.ToLower(cand)
+				if newKey != oldKey {
+					if other, dup := store.users[newKey]; dup && other.ID != user.ID {
+						writeJSON(w, http.StatusConflict, map[string]string{"error": "Ese nombre de usuario ya está en uso por otro jugador."})
+						return
+					}
+					delete(store.users, oldKey)
+					user.Username = cand
+					store.users[newKey] = user
+					oldKey = newKey
+				} else {
+					user.Username = cand
+				}
+			}
+		}
+		if req.Email != nil {
+			candEmail := strings.ToLower(strings.TrimSpace(*req.Email))
+			if candEmail != "" {
+				for _, other := range store.users {
+					if other.ID != user.ID && strings.EqualFold(strings.TrimSpace(other.Email), candEmail) {
+						writeJSON(w, http.StatusConflict, map[string]string{"error": "Ese correo electrónico ya está vinculado a otra cuenta."})
+						return
+					}
+				}
+			}
+			user.Email = candEmail
+		}
+		if req.FullName != nil {
+			user.FullName = strings.TrimSpace(*req.FullName)
+		}
+		if req.Phone != nil {
+			user.Phone = strings.TrimSpace(*req.Phone)
+		}
+		if req.Country != nil {
+			user.Country = strings.TrimSpace(*req.Country)
+		}
+		if req.BirthDate != nil {
+			user.BirthDate = strings.TrimSpace(*req.BirthDate)
+		}
+		if req.AvatarIcon != nil && strings.TrimSpace(*req.AvatarIcon) != "" {
+			user.AvatarIcon = strings.TrimSpace(*req.AvatarIcon)
+		}
+		if req.DefaultTronAddress != nil {
+			addr := strings.TrimSpace(*req.DefaultTronAddress)
+			if addr != "" && (!strings.HasPrefix(addr, "T") || len(addr) != 34) {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "La dirección TRC-20 debe iniciar con 'T' y tener 34 caracteres."})
+				return
+			}
+			user.DefaultTronAddress = addr
+		}
+		if req.ExchangeName != nil {
+			user.ExchangeName = strings.TrimSpace(*req.ExchangeName)
+		}
+		nowUpd := time.Now()
+		user.LastActivityAt = &nowUpd
+
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":                   true,
+			"message":              "Perfil actualizado correctamente",
+			"user":                 user,
+			"username":             user.Username,
+			"full_name":            user.FullName,
+			"email":                user.Email,
+			"phone":                user.Phone,
+			"country":              user.Country,
+			"birth_date":           user.BirthDate,
+			"avatar_icon":          user.AvatarIcon,
+			"default_tron_address": user.DefaultTronAddress,
+			"exchange_name":        user.ExchangeName,
+			"token":                generateSessionToken(user.ID, user.Username),
+		})
+		return
+	}
+
+	// GET /api/v1/user/profile: si incluye Authorization Bearer, verificar bloqueo e inactividad 20m
+	if tok := extractBearerToken(r); tok != "" {
+		claims, err := verifySessionToken(tok)
+		if err != nil {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{
+				"error":         "Sesión expirada o no autenticada. Inicia sesión nuevamente.",
+				"auth_required": true,
+			})
+			return
+		}
+		blocked, motivo, idleExpired := checkAndTouchUserSession(claims)
+		if blocked {
+			writeAccountBlocked(w, motivo)
+			return
+		}
+		if idleExpired {
+			writeSessionIdleExpired(w)
+			return
+		}
 	}
 
 	username := r.URL.Query().Get("username")
@@ -1150,7 +1598,13 @@ func handleProfile(w http.ResponseWriter, r *http.Request) {
 
 	if neon != nil {
 		row, err := neon.QueryRow(`
-			SELECT u.id::text, u.username, COALESCE(u.email, '') as email, COALESCE(u.phone, '') as phone,
+			SELECT u.id::text, u.username, COALESCE(u.full_name, '') as full_name,
+			       COALESCE(u.email, '') as email, COALESCE(u.phone, '') as phone,
+			       COALESCE(u.country, '') as country, COALESCE(u.birth_date, '') as birth_date,
+			       COALESCE(u.avatar_icon, '🐼') as avatar_icon,
+			       COALESCE(u.default_tron_address, '') as default_tron_address,
+			       COALESCE(u.exchange_name, '') as exchange_name,
+			       COALESCE(u.security_question, '') as security_question,
 			       u.cuenta_verificada, u.fecha_verificacion, COALESCE(u.tx_hash_verificacion, '') as tx_hash_verificacion,
 			       COALESCE(u.metodo_pago_verificacion, '') as metodo_pago_verificacion,
 			       u.vip_level, u.vip_xp, COALESCE(w.balance_diamantes, 0)::bigint as balance_diamantes,
@@ -1202,6 +1656,84 @@ func handleProfile(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, user)
 }
 
+type ChangePasswordRequest struct {
+	CurrentPassword string `json:"current_password"`
+	NewPassword     string `json:"new_password"`
+}
+
+func handleChangePassword(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodOptions {
+		enableCORS(w)
+		return
+	}
+	if r.Method != http.MethodPost && r.Method != http.MethodPut {
+		http.Error(w, "Método no permitido", http.StatusMethodNotAllowed)
+		return
+	}
+	claims, ok := requireUserSession(w, r, "")
+	if !ok {
+		return
+	}
+	var req ChangePasswordRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Formato JSON inválido"})
+		return
+	}
+	if len(req.NewPassword) < 6 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "La nueva contraseña debe tener al menos 6 caracteres."})
+		return
+	}
+
+	if neon != nil {
+		row, err := neon.QueryRow(`
+			SELECT id::text, password_hash
+			FROM users
+			WHERE ($1::text != '' AND id::text = $1) OR LOWER(TRIM(username)) = LOWER(TRIM($2))
+			ORDER BY ($1::text != '' AND id::text = $1) DESC
+			LIMIT 1
+		`, claims.UID, claims.Username)
+		if err != nil || row == nil || row["id"] == nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "Usuario no encontrado"})
+			return
+		}
+		if req.CurrentPassword != "" && parseOptString(row["password_hash"]) != hashPassword(req.CurrentPassword) {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "La contraseña actual ingresada es incorrecta."})
+			return
+		}
+		userID := parseOptString(row["id"])
+		if err := neon.Exec(`UPDATE users SET password_hash = $1, updated_at = NOW() WHERE id = $2::uuid`, hashPassword(req.NewPassword), userID); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "No se pudo actualizar la contraseña."})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "Contraseña actualizada exitosamente."})
+		return
+	}
+
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	key := strings.ToLower(strings.TrimSpace(claims.Username))
+	user, exists := store.users[key]
+	if !exists {
+		for _, candidate := range store.users {
+			if candidate.ID == claims.UID {
+				user = candidate
+				exists = true
+				break
+			}
+		}
+	}
+	if !exists {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "Usuario no encontrado"})
+		return
+	}
+	if req.CurrentPassword != "" && user.PasswordHash != hashPassword(req.CurrentPassword) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "La contraseña actual ingresada es incorrecta."})
+		return
+	}
+	user.PasswordHash = hashPassword(req.NewPassword)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "Contraseña actualizada exitosamente."})
+}
+
 type SyncBalanceRequest struct {
 	Username             string  `json:"username"`
 	BalanceDiamantes     float64 `json:"balance_diamantes"`
@@ -1211,6 +1743,31 @@ type SyncBalanceRequest struct {
 	Email                string  `json:"email,omitempty"`
 	Phone                string  `json:"phone,omitempty"`
 	Source               string  `json:"source,omitempty"`
+}
+
+func computeNextBetPoolOnWin(activeBetPool, lastBetAmount, win int64, source string) int64 {
+	if strings.Contains(strings.ToLower(source), "plinko") {
+		used := (win + 14) / 15
+		if used < 10 {
+			used = 10
+		}
+		if used > activeBetPool {
+			used = activeBetPool
+		}
+		return activeBetPool - used
+	}
+	used := lastBetAmount
+	if used <= 0 {
+		used = activeBetPool
+	}
+	minRequired := (win + MaxSyncWinMultiplier - 1) / MaxSyncWinMultiplier
+	if used < minRequired {
+		used = minRequired
+	}
+	if used > activeBetPool {
+		used = activeBetPool
+	}
+	return activeBetPool - used
 }
 
 func handleSyncBalance(w http.ResponseWriter, r *http.Request) {
@@ -1255,6 +1812,7 @@ func handleSyncBalance(w http.ResponseWriter, r *http.Request) {
 			       COALESCE(w.balance_diamantes, 0)::bigint as balance_diamantes,
 			       COALESCE(w.balance_bono_diamantes, 0)::bigint as balance_bono_diamantes,
 			       COALESCE(w.active_bet_pool, 0)::bigint as active_bet_pool,
+			       COALESCE(w.last_bet_amount, 0)::bigint as last_bet_amount,
 			       w.last_bet_at
 			FROM users u
 			LEFT JOIN wallets w ON u.id = w.user_id
@@ -1274,6 +1832,7 @@ func handleSyncBalance(w http.ResponseWriter, r *http.Request) {
 		currentXP := parseNumber(row["vip_xp"])
 		currentLevel := fmt.Sprintf("%v", row["vip_level"])
 		activeBetPool := parseNumber(row["active_bet_pool"])
+		lastBetAmount := parseNumber(row["last_bet_amount"])
 		lastBetAt := parseNeonTime(row["last_bet_at"])
 
 		_ = neon.Exec(`
@@ -1302,13 +1861,14 @@ func handleSyncBalance(w http.ResponseWriter, r *http.Request) {
 			err = neon.Exec(`
 				UPDATE wallets
 				SET balance_diamantes = $2,
-				    active_bet_pool = LEAST(COALESCE(active_bet_pool, 0) + $3, 50000),
+				    active_bet_pool = LEAST(COALESCE(active_bet_pool, 0) + $3, $4),
+				    last_bet_amount = $3,
 				    last_bet_at = NOW(),
 				    total_jugado_diamantes = COALESCE(total_jugado_diamantes, 0) + $3,
 				    weekly_wagered_diamantes = COALESCE(weekly_wagered_diamantes, 0) + $3,
 				    updated_at = NOW()
 				WHERE user_id = $1::uuid
-			`, userID, balDiamantes, bet)
+			`, userID, balDiamantes, bet, MaxActiveBetPool)
 			if err != nil {
 				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Error actualizando billetera en Neon: " + err.Error()})
 				return
@@ -1354,7 +1914,7 @@ func handleSyncBalance(w http.ResponseWriter, r *http.Request) {
 
 		// delta > 0 (premio / cashout de juego)
 		win := delta
-		if activeBetPool < 10 || lastBetAt == nil || time.Since(*lastBetAt) > 20*time.Minute {
+		if activeBetPool <= 0 || lastBetAt == nil || time.Since(*lastBetAt) > 20*time.Minute {
 			logBalanceAudit(userID, canonicalUser, "BLOCKED_NO_BET", win, currentBalance, currentBalance, ip,
 				fmt.Sprintf("intento=%d pool=%d source=%s", balDiamantes, activeBetPool, source))
 			writeJSON(w, http.StatusForbidden, map[string]any{
@@ -1384,17 +1944,7 @@ func handleSyncBalance(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		var nextPool int64 = 0
-		if strings.Contains(strings.ToLower(source), "plinko") {
-			used := (win + 14) / 15
-			if used < 10 {
-				used = 10
-			}
-			if used > activeBetPool {
-				used = activeBetPool
-			}
-			nextPool = activeBetPool - used
-		}
+		nextPool := computeNextBetPoolOnWin(activeBetPool, lastBetAmount, win, source)
 
 		err = neon.Exec(`
 			UPDATE wallets
@@ -1429,6 +1979,15 @@ func handleSyncBalance(w http.ResponseWriter, r *http.Request) {
 	defer store.mu.Unlock()
 	user, exists := store.users[key]
 	if !exists {
+		for _, candidate := range store.users {
+			if candidate.ID == claims.UID {
+				user = candidate
+				exists = true
+				break
+			}
+		}
+	}
+	if !exists {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "Usuario no encontrado"})
 		return
 	}
@@ -1454,13 +2013,14 @@ func handleSyncBalance(w http.ResponseWriter, r *http.Request) {
 		now := time.Now()
 		user.BalanceDiamantes = balDiamantes
 		user.ActiveBetPool += bet
-		if user.ActiveBetPool > 50000 {
-			user.ActiveBetPool = 50000
+		if user.ActiveBetPool > MaxActiveBetPool {
+			user.ActiveBetPool = MaxActiveBetPool
 		}
+		user.LastBetAmount = bet
 		user.LastBetAt = &now
 		user.WeeklyWageredDiamantes += bet
 
-		maxXPDelta := int(bet/10)
+		maxXPDelta := int(bet / 10)
 		if maxXPDelta < 1 {
 			maxXPDelta = 1
 		}
@@ -1492,7 +2052,7 @@ func handleSyncBalance(w http.ResponseWriter, r *http.Request) {
 
 	// delta > 0 en memoria
 	win := delta
-	if user.ActiveBetPool < 10 || user.LastBetAt == nil || time.Since(*user.LastBetAt) > 20*time.Minute {
+	if user.ActiveBetPool <= 0 || user.LastBetAt == nil || time.Since(*user.LastBetAt) > 20*time.Minute {
 		appendMemAuditLocked(user.ID, user.Username, "BLOCKED_NO_BET", win, currentBalance, currentBalance, ip,
 			fmt.Sprintf("intento=%d pool=%d source=%s", balDiamantes, user.ActiveBetPool, source))
 		writeJSON(w, http.StatusForbidden, map[string]any{
@@ -1523,18 +2083,7 @@ func handleSyncBalance(w http.ResponseWriter, r *http.Request) {
 	}
 
 	prevPool := user.ActiveBetPool
-	if strings.Contains(strings.ToLower(source), "plinko") {
-		used := (win + 14) / 15
-		if used < 10 {
-			used = 10
-		}
-		if used > user.ActiveBetPool {
-			used = user.ActiveBetPool
-		}
-		user.ActiveBetPool -= used
-	} else {
-		user.ActiveBetPool = 0
-	}
+	user.ActiveBetPool = computeNextBetPoolOnWin(user.ActiveBetPool, user.LastBetAmount, win, source)
 	user.BalanceDiamantes = balDiamantes
 	appendMemAuditLocked(user.ID, user.Username, "GAME_WIN", win, currentBalance, balDiamantes, ip,
 		fmt.Sprintf("pool=%d->%d source=%s", prevPool, user.ActiveBetPool, source))
@@ -1788,13 +2337,12 @@ func handleDeposit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	key := strings.ToLower(strings.TrimSpace(req.Username))
-
-	if blocked, motivo := checkUserBlocked("", req.Username); blocked {
-		logBalanceAudit("", req.Username, "BLOCKED_SUSPENDED", 0, 0, 0, getClientIP(r), "Intento de depósito en cuenta bloqueada: "+motivo)
-		writeAccountBlocked(w, motivo)
+	claims, ok := requireUserSession(w, r, req.Username)
+	if !ok {
 		return
 	}
+	req.Username = claims.Username
+	key := strings.ToLower(strings.TrimSpace(req.Username))
 
 	if req.MontoUSDT < 10 {
 		writeJSON(w, http.StatusBadRequest, map[string]string{
@@ -1916,6 +2464,16 @@ func handleApproveDeposit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// En Panda para Creadores: exigir clave de admin o sesión de usuario autenticada activa
+	adminKey := getAdminAPIKey()
+	providedAdmin := strings.TrimSpace(r.Header.Get("X-Admin-Key"))
+	isAdmin := adminKey != "" && len(providedAdmin) == len(adminKey) && subtle.ConstantTimeCompare([]byte(providedAdmin), []byte(adminKey)) == 1
+	if !isAdmin {
+		if _, ok := requireUserSession(w, r, ""); !ok {
+			return
+		}
+	}
+
 	var req ApproveDepositRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Formato JSON inválido"})
@@ -1985,8 +2543,9 @@ func handleApproveDeposit(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if record.Estado == "APROBADA" {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"message":  "El depósito ya se encontraba aprobado previamente",
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"success":  false,
+			"error":    "El depósito ya se encontraba aprobado previamente",
 			"deposito": record,
 		})
 		return
@@ -3146,6 +3705,8 @@ type SurveyAnswerPayload struct {
 type SurveySubmissionRequest struct {
 	Username            string                `json:"username"`
 	EncuestaID          string                `json:"encuesta_id"`
+	EncuestaTitulo      string                `json:"encuesta_titulo,omitempty"`
+	Categoria           string                `json:"categoria,omitempty"`
 	RecompensaDiamantes int64                 `json:"recompensa_diamantes,omitempty"`
 	Respuestas          []SurveyAnswerPayload `json:"respuestas"`
 }
@@ -3181,6 +3742,15 @@ func handleResponderEncuesta(w http.ResponseWriter, r *http.Request) {
 	if encID == "" {
 		encID = "encuesta_diaria"
 	}
+	encTitle := strings.TrimSpace(req.EncuestaTitulo)
+	if encTitle == "" {
+		encTitle = "Encuesta de Calidad"
+	}
+	encCat := strings.TrimSpace(req.Categoria)
+	if encCat == "" {
+		encCat = "Comunidad"
+	}
+	todayUTC := time.Now().UTC().Format("2006-01-02")
 	// Ignorar cualquier monto enviado por el cliente: recompensa fija en servidor
 	reward := SurveyRewardDiamonds
 	ip := getClientIP(r)
@@ -3188,7 +3758,7 @@ func handleResponderEncuesta(w http.ResponseWriter, r *http.Request) {
 	if neon != nil {
 		respJSON, _ := json.Marshal(req.Respuestas)
 		uRow, uErr := neon.QueryRow(`
-			SELECT u.id::text, COALESCE(u.vip_xp, 0)::bigint as vip_xp,
+			SELECT u.id::text, u.username, COALESCE(u.vip_xp, 0)::bigint as vip_xp,
 			       COALESCE(w.balance_diamantes, 0)::bigint as balance_diamantes
 			FROM users u LEFT JOIN wallets w ON u.id = w.user_id
 			WHERE ($1::text != '' AND u.id::text = $1) OR LOWER(TRIM(u.username)) = $2
@@ -3199,12 +3769,16 @@ func handleResponderEncuesta(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		userID := fmt.Sprintf("%v", uRow["id"])
+		canonicalUser := parseOptString(uRow["username"])
+		if canonicalUser != "" {
+			targetUser = canonicalUser
+		}
 		balBefore := parseNumber(uRow["balance_diamantes"])
 
 		err := neon.Exec(`
-			INSERT INTO respuestas_encuestas (encuesta_id, encuesta_titulo, categoria, user_id, username, respuestas, recompensa_diamantes)
-			VALUES ($1, 'Encuesta de Calidad', 'Comunidad', $2::uuid, $3, $4::jsonb, $5)
-		`, encID, userID, targetUser, string(respJSON), reward)
+			INSERT INTO respuestas_encuestas (encuesta_id, encuesta_titulo, categoria, user_id, username, respuestas, recompensa_diamantes, fecha_dia)
+			VALUES ($1, $2, $3, $4::uuid, $5, $6::jsonb, $7, $8::date)
+		`, encID, encTitle, encCat, userID, targetUser, string(respJSON), reward, todayUTC)
 
 		if err != nil {
 			errLower := strings.ToLower(err.Error())
@@ -3242,6 +3816,8 @@ func handleResponderEncuesta(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":                      true,
 			"message":                 fmt.Sprintf("¡Encuesta completada exitosamente! Se han sumado +%d 💎 a tu cuenta.", reward),
+			"encuesta_id":             encID,
+			"fecha_dia":               todayUTC,
 			"recompensa_diamantes":    reward,
 			"nuevo_balance_diamantes": balAfter,
 			"nuevo_vip_xp":            xpAfter,
@@ -3254,13 +3830,22 @@ func handleResponderEncuesta(w http.ResponseWriter, r *http.Request) {
 
 	user, exists := store.users[key]
 	if !exists {
+		for _, candidate := range store.users {
+			if candidate.ID == claims.UID {
+				user = candidate
+				exists = true
+				break
+			}
+		}
+	}
+	if !exists {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "Usuario no encontrado"})
 		return
 	}
 	if store.surveyClaims == nil {
 		store.surveyClaims = make(map[string]bool)
 	}
-	claimKey := key + "|" + encID + "|" + time.Now().Format("2006-01-02")
+	claimKey := strings.ToLower(user.Username) + "|" + encID + "|" + todayUTC
 	if store.surveyClaims[claimKey] {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "Ya has completado esta encuesta en el día de hoy"})
 		return
@@ -3276,6 +3861,8 @@ func handleResponderEncuesta(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                      true,
 		"message":                 fmt.Sprintf("¡Encuesta completada exitosamente! Se han sumado +%d 💎 a tu cuenta.", reward),
+		"encuesta_id":             encID,
+		"fecha_dia":               todayUTC,
 		"recompensa_diamantes":    reward,
 		"nuevo_balance_diamantes": user.BalanceDiamantes,
 		"nuevo_vip_xp":            user.VIPXP,
@@ -3287,7 +3874,76 @@ func handleGetRespuestasEncuestas(w http.ResponseWriter, r *http.Request) {
 		enableCORS(w)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+
+	targetUser := strings.TrimSpace(r.URL.Query().Get("username"))
+	var targetUID string
+	if tok := extractBearerToken(r); tok != "" {
+		if claims, err := verifySessionToken(tok); err == nil && claims != nil {
+			targetUID = claims.UID
+			if targetUser == "" {
+				targetUser = claims.Username
+			}
+		}
+	}
+	todayUTC := time.Now().UTC().Format("2006-01-02")
+	if targetUser == "" && targetUID == "" {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":          true,
+			"fecha_dia":   todayUTC,
+			"completadas": []string{},
+		})
+		return
+	}
+
+	if neon != nil {
+		rows, err := neon.Query(`
+			SELECT encuesta_id, COALESCE(encuesta_titulo, '') as encuesta_titulo,
+			       COALESCE(recompensa_diamantes, 0)::bigint as recompensa_diamantes,
+			       fecha_dia::text as fecha_dia
+			FROM respuestas_encuestas
+			WHERE (($1::text != '' AND user_id::text = $1) OR ($2::text != '' AND LOWER(TRIM(username)) = LOWER(TRIM($2))))
+			  AND (fecha_dia = $3::date OR fecha_dia = CURRENT_DATE)
+			ORDER BY fecha_respuesta DESC
+		`, targetUID, targetUser, todayUTC)
+		completadas := make([]string, 0)
+		seen := make(map[string]bool)
+		if err == nil {
+			for _, row := range rows {
+				eid := parseOptString(row["encuesta_id"])
+				if eid != "" && !seen[eid] {
+					seen[eid] = true
+					completadas = append(completadas, eid)
+				}
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":          true,
+			"fecha_dia":   todayUTC,
+			"completadas": completadas,
+		})
+		return
+	}
+
+	lowerUser := strings.ToLower(targetUser)
+	prefix := lowerUser + "|"
+	suffix := "|" + todayUTC
+	completadas := make([]string, 0)
+	store.mu.RLock()
+	for k, v := range store.surveyClaims {
+		if v && strings.HasPrefix(k, prefix) && strings.HasSuffix(k, suffix) {
+			mid := strings.TrimSuffix(strings.TrimPrefix(k, prefix), suffix)
+			if mid != "" {
+				completadas = append(completadas, mid)
+			}
+		}
+	}
+	store.mu.RUnlock()
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":          true,
+		"fecha_dia":   todayUTC,
+		"completadas": completadas,
+	})
 }
 
 // =============================================================================
@@ -3885,6 +4541,7 @@ func main() {
 	mux.HandleFunc("/api/v1/auth/security-question", handleSecurityQuestion)
 	mux.HandleFunc("/api/v1/auth/reset-by-security", handleResetBySecurity)
 	mux.HandleFunc("/api/v1/user/update-security-question", handleUpdateSecurityQuestion)
+	mux.HandleFunc("/api/v1/user/change-password", handleChangePassword)
 	mux.HandleFunc("/api/v1/user/profile", handleProfile)
 	mux.HandleFunc("/api/v1/user/sync-balance", handleSyncBalance)
 	mux.HandleFunc("/api/v1/wallet/sync-balance", handleSyncBalance)
