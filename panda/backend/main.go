@@ -26,6 +26,8 @@ import (
 const DiamondRate = 10                        // 1 USDT = 10 Diamantes 💎
 const VerificationFeeDiamonds = 100           // Costo de verificación (100 💎 = 10 USDT)
 const SurveyRewardDiamonds int64 = 50         // Recompensa fija de encuesta diaria en servidor
+const MaxDailySurveysNoDeposit = 1            // Máximo 1 encuesta por día si nunca ha recargado
+const MaxDailySurveysWithDeposit = 5          // Máximo 5 encuestas por día tras primera recarga aprobada
 const MaxSyncWinMultiplier int64 = 1200       // Multiplicador máximo por apuesta en sync-balance (Panda Creadores)
 const MaxSingleSyncWin int64 = 50000000       // Tope máximo de ganancia neta por sincronización (Panda Creadores)
 const MaxActiveBetPool int64 = 50000000       // Tope máximo de apuestas acumuladas en curso
@@ -4128,11 +4130,41 @@ func handleResponderEncuesta(w http.ResponseWriter, r *http.Request) {
 			targetUser = canonicalUser
 		}
 		balBefore := parseNumber(uRow["balance_diamantes"])
+		hasRecharge := hasApprovedRechargeNeon(userID, targetUser)
+		maxDaily := MaxDailySurveysWithDeposit
+		if !hasRecharge {
+			maxDaily = MaxDailySurveysNoDeposit
+		}
 
-		err := neon.Exec(`
-			INSERT INTO respuestas_encuestas (encuesta_id, encuesta_titulo, categoria, user_id, username, respuestas, recompensa_diamantes, fecha_dia)
-			VALUES ($1, $2, $3, $4::uuid, $5, $6::jsonb, $7, $8::date)
-		`, encID, encTitle, encCat, userID, targetUser, string(respJSON), reward, todayUTC)
+		insRow, err := neon.QueryRow(`
+			WITH locked_user AS (
+				SELECT id FROM users WHERE id = $4::uuid FOR UPDATE
+			),
+			daily_check AS (
+				SELECT
+					(SELECT COUNT(*)::int FROM respuestas_encuestas re
+					 WHERE (re.user_id = lu.id OR LOWER(TRIM(re.username)) = LOWER(TRIM($5)))
+					   AND (re.fecha_dia = $8::date OR re.fecha_dia = CURRENT_DATE)) AS cnt,
+					EXISTS (
+						SELECT 1 FROM respuestas_encuestas dup
+						WHERE (dup.user_id = lu.id OR LOWER(TRIM(dup.username)) = LOWER(TRIM($5)))
+						  AND dup.encuesta_id = $1
+						  AND (dup.fecha_dia = $8::date OR dup.fecha_dia = CURRENT_DATE)
+					) AS already_done
+				FROM locked_user lu
+			),
+			inserted AS (
+				INSERT INTO respuestas_encuestas (encuesta_id, encuesta_titulo, categoria, user_id, username, respuestas, recompensa_diamantes, fecha_dia)
+				SELECT $1, $2, $3, lu.id, $5, $6::jsonb, $7, $8::date
+				FROM locked_user lu, daily_check dc
+				WHERE NOT dc.already_done AND dc.cnt < $9
+				RETURNING id::text
+			)
+			SELECT dc.cnt AS prev_count,
+			       dc.already_done AS already_done,
+			       COALESCE((SELECT id FROM inserted), '') AS inserted_id
+			FROM daily_check dc
+		`, encID, encTitle, encCat, userID, targetUser, string(respJSON), reward, todayUTC, maxDaily)
 
 		if err != nil {
 			errLower := strings.ToLower(err.Error())
@@ -4142,6 +4174,35 @@ func handleResponderEncuesta(w http.ResponseWriter, r *http.Request) {
 			}
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "No se pudo registrar la encuesta en Neon: " + err.Error()})
 			return
+		}
+
+		if insRow != nil {
+			if already, ok := insRow["already_done"].(bool); ok && already {
+				writeJSON(w, http.StatusConflict, map[string]string{"error": "Ya has completado esta encuesta en el día de hoy"})
+				return
+			}
+			if parseOptString(insRow["inserted_id"]) == "" {
+				prevCnt := int(parseNumber(insRow["prev_count"]))
+				if !hasRecharge {
+					writeJSON(w, http.StatusForbidden, map[string]any{
+						"ok":               false,
+						"error":            "LIMITE_DIARIO_SIN_RECARGA",
+						"requiere_recarga": true,
+						"limite_diario":    MaxDailySurveysNoDeposit,
+						"completadas_hoy":  prevCnt,
+						"message":          "Sin una primera recarga solo puedes responder 1 encuesta por día. Realiza tu primera recarga para desbloquear las 5 encuestas diarias.",
+					})
+					return
+				}
+				writeJSON(w, http.StatusTooManyRequests, map[string]any{
+					"ok":              false,
+					"error":           "LIMITE_DIARIO_ALCANZADO",
+					"limite_diario":   MaxDailySurveysWithDeposit,
+					"completadas_hoy": prevCnt,
+					"message":         "Ya completaste el máximo de 5 encuestas disponibles en el día de hoy.",
+				})
+				return
+			}
 		}
 
 		_ = neon.Exec(`
@@ -4199,9 +4260,44 @@ func handleResponderEncuesta(w http.ResponseWriter, r *http.Request) {
 	if store.surveyClaims == nil {
 		store.surveyClaims = make(map[string]bool)
 	}
-	claimKey := strings.ToLower(user.Username) + "|" + encID + "|" + todayUTC
+	userLower := strings.ToLower(user.Username)
+	claimKey := userLower + "|" + encID + "|" + todayUTC
 	if store.surveyClaims[claimKey] {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "Ya has completado esta encuesta en el día de hoy"})
+		return
+	}
+	hasRecharge := hasApprovedRechargeMem(user)
+	maxDaily := MaxDailySurveysWithDeposit
+	if !hasRecharge {
+		maxDaily = MaxDailySurveysNoDeposit
+	}
+	prefix := userLower + "|"
+	suffix := "|" + todayUTC
+	completedToday := 0
+	for k, v := range store.surveyClaims {
+		if v && strings.HasPrefix(k, prefix) && strings.HasSuffix(k, suffix) {
+			completedToday++
+		}
+	}
+	if completedToday >= maxDaily {
+		if !hasRecharge {
+			writeJSON(w, http.StatusForbidden, map[string]any{
+				"ok":               false,
+				"error":            "LIMITE_DIARIO_SIN_RECARGA",
+				"requiere_recarga": true,
+				"limite_diario":    MaxDailySurveysNoDeposit,
+				"completadas_hoy":  completedToday,
+				"message":          "Sin una primera recarga solo puedes responder 1 encuesta por día. Realiza tu primera recarga para desbloquear las 5 encuestas diarias.",
+			})
+			return
+		}
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{
+			"ok":              false,
+			"error":           "LIMITE_DIARIO_ALCANZADO",
+			"limite_diario":   MaxDailySurveysWithDeposit,
+			"completadas_hoy": completedToday,
+			"message":         "Ya completaste el máximo de 5 encuestas disponibles en el día de hoy.",
+		})
 		return
 	}
 	store.surveyClaims[claimKey] = true
@@ -4270,10 +4366,17 @@ func handleGetRespuestasEncuestas(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
+		hasRecharge := hasApprovedRechargeNeon(targetUID, targetUser)
+		maxDaily := MaxDailySurveysWithDeposit
+		if !hasRecharge {
+			maxDaily = MaxDailySurveysNoDeposit
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":          true,
-			"fecha_dia":   todayUTC,
-			"completadas": completadas,
+			"ok":                     true,
+			"fecha_dia":              todayUTC,
+			"completadas":            completadas,
+			"tiene_recarga_aprobada": hasRecharge,
+			"limite_diario":          maxDaily,
 		})
 		return
 	}
@@ -4282,7 +4385,18 @@ func handleGetRespuestasEncuestas(w http.ResponseWriter, r *http.Request) {
 	prefix := lowerUser + "|"
 	suffix := "|" + todayUTC
 	completadas := make([]string, 0)
+	hasRecharge := false
 	store.mu.RLock()
+	if u, exists := store.users[lowerUser]; exists {
+		hasRecharge = hasApprovedRechargeMem(u)
+	} else if targetUID != "" {
+		for _, cand := range store.users {
+			if cand.ID == targetUID {
+				hasRecharge = hasApprovedRechargeMem(cand)
+				break
+			}
+		}
+	}
 	for k, v := range store.surveyClaims {
 		if v && strings.HasPrefix(k, prefix) && strings.HasSuffix(k, suffix) {
 			mid := strings.TrimSuffix(strings.TrimPrefix(k, prefix), suffix)
@@ -4293,10 +4407,16 @@ func handleGetRespuestasEncuestas(w http.ResponseWriter, r *http.Request) {
 	}
 	store.mu.RUnlock()
 
+	maxDaily := MaxDailySurveysWithDeposit
+	if !hasRecharge {
+		maxDaily = MaxDailySurveysNoDeposit
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":          true,
-		"fecha_dia":   todayUTC,
-		"completadas": completadas,
+		"ok":                     true,
+		"fecha_dia":              todayUTC,
+		"completadas":            completadas,
+		"tiene_recarga_aprobada": hasRecharge,
+		"limite_diario":          maxDaily,
 	})
 }
 

@@ -1816,6 +1816,19 @@
       cursor: default;
     }
 
+    .survey-card-dash.locked-no-recharge {
+      border-color: rgba(255, 183, 0, 0.32);
+      opacity: 0.92;
+    }
+
+    .survey-card-dash.locked-no-recharge .survey-btn-action,
+    .survey-card-dash.locked-no-recharge .survey-btn-action span {
+      background: rgba(255, 183, 0, 0.14) !important;
+      color: #ffb700 !important;
+      border: 1px solid rgba(255, 183, 0, 0.42);
+      box-shadow: none;
+    }
+
     /* Estilos de la Sección En Construcción (Misiones) */
     .under-construction-card {
       background: linear-gradient(145deg, #111a2e 0%, #16223b 100%);
@@ -2318,23 +2331,33 @@
     <section id="surveysSectionView" style="display: none;">
 
       <!-- Encabezado de la Sección de Encuestas -->
-      <div style="margin-bottom: 1.75rem; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 1rem; border-bottom: 1px solid rgba(255, 255, 255, 0.08); padding-bottom: 1.25rem;">
+      <div style="margin-bottom: 1.25rem; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 1rem; border-bottom: 1px solid rgba(255, 255, 255, 0.08); padding-bottom: 1.25rem;">
         <div>
           <h2 style="font-size: 1.45rem; font-weight: 900; color: #fff; display: flex; align-items: center; gap: 0.6rem;">
             <span>🎯</span> Encuestas Disponibles Hoy
           </h2>
-          <p style="font-size: 0.85rem; color: var(--text-muted); margin-top: 0.35rem;">
-            Completa estas 5 encuestas seleccionadas del catálogo oficial y gana diamantes directos a tu balance.
+          <p style="font-size: 0.85rem; color: var(--text-muted); margin-top: 0.35rem;" id="surveysHeaderSubtext">
+            Completa estas encuestas seleccionadas del catálogo oficial y gana diamantes directos a tu balance.
           </p>
         </div>
-        <div style="display: flex; align-items: center; gap: 0.75rem;">
-          <span style="font-size: 0.8rem; background: rgba(0, 231, 1, 0.12); color: #00e701; border: 1px solid rgba(0, 231, 1, 0.25); padding: 0.4rem 0.85rem; border-radius: 20px; font-weight: 700;">
+        <div style="display: flex; align-items: center; gap: 0.75rem; flex-wrap: wrap;">
+          <span id="surveysDailyLimitChip" style="font-size: 0.8rem; background: rgba(0, 231, 1, 0.12); color: #00e701; border: 1px solid rgba(0, 231, 1, 0.25); padding: 0.4rem 0.85rem; border-radius: 20px; font-weight: 700;">
             ● 5 Disponibles Hoy
           </span>
           <span style="font-size: 0.8rem; color: var(--text-muted); background: rgba(255, 255, 255, 0.05); padding: 0.4rem 0.85rem; border-radius: 20px;">
             Pool de 100 encuestas activas
           </span>
         </div>
+      </div>
+
+      <!-- Aviso de límite de 1 encuesta diaria para cuentas sin primera recarga -->
+      <div id="surveysNoRechargeBanner" style="display: none; margin-bottom: 1.35rem; background: rgba(255, 183, 0, 0.09); border: 1px solid rgba(255, 183, 0, 0.38); border-radius: 12px; padding: 0.9rem 1.15rem; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 0.85rem;">
+        <div style="font-size: 0.84rem; color: #e2e8f0; line-height: 1.45;" id="surveysNoRechargeBannerText">
+          🎁 <strong>Cuenta sin primera recarga:</strong> Puedes responder <strong>1 encuesta diaria</strong> (+50 💎). Realiza tu primera recarga para desbloquear las <strong>5 encuestas diarias</strong>.
+        </div>
+        <a href="recargar.html" class="btn btn-deposit" style="padding: 0.5rem 1rem; font-size: 0.78rem; font-weight: 900; text-decoration: none; white-space: nowrap;">
+          💎 Hacer 1ra Recarga
+        </a>
       </div>
 
       <div class="surveys-cards-grid" id="dailySurveysGridMount">
@@ -3367,6 +3390,7 @@
             updateUI();
             if (typeof updateDailyChestStatus === 'function') updateDailyChestStatus();
             if (typeof updateRouletteStatus === 'function') updateRouletteStatus();
+            if (typeof renderDailySurveysUI === 'function') renderDailySurveysUI();
           });
           if (typeof syncCompletedSurveysFromBackend === 'function') {
             await syncCompletedSurveysFromBackend();
@@ -4250,6 +4274,28 @@
       return chosen;
     }
 
+    function hasUserApprovedRecharge() {
+      return Boolean(userState && (userState.tiene_recarga_aprobada || userState.primer_deposito_realizado));
+    }
+
+    function getCompletedSurveysTodayCount() {
+      if (!userState || !userState.isLoggedIn || !userState.username) return 0;
+      const today = getTodayDateString();
+      const currentUser = (userState.username || '').toLowerCase();
+      const ids = new Set();
+      surveyResponses.forEach(r => {
+        if (r && r.encuesta_id && r.fecha_dia === today && (r.username || '').toLowerCase() === currentUser) {
+          ids.add(r.encuesta_id);
+        }
+      });
+      return ids.size;
+    }
+
+    function isDailySurveyQuotaReached() {
+      if (!userState || !userState.isLoggedIn || !userState.username) return false;
+      return !hasUserApprovedRecharge() && getCompletedSurveysTodayCount() >= 1;
+    }
+
     function isSurveyCompletedToday(surveyId) {
       if (!userState || !userState.isLoggedIn || !userState.username) return false;
       const today = getTodayDateString();
@@ -4273,6 +4319,17 @@
         if (!data || !Array.isArray(data.completadas)) return;
         const today = data.fecha_dia || getTodayDateString();
         let changed = false;
+        if (typeof data.tiene_recarga_aprobada === 'boolean' && userState.tiene_recarga_aprobada !== data.tiene_recarga_aprobada) {
+          window.__PANDA_APPLYING_BACKEND_SYNC__ = true;
+          try {
+            userState.tiene_recarga_aprobada = data.tiene_recarga_aprobada;
+            if (data.tiene_recarga_aprobada) userState.primer_deposito_realizado = true;
+            localStorage.setItem(storageKey, JSON.stringify(userState));
+          } finally {
+            window.__PANDA_APPLYING_BACKEND_SYNC__ = false;
+          }
+          changed = true;
+        }
         data.completadas.forEach(encId => {
           if (!encId) return;
           const exists = surveyResponses.some(r =>
@@ -4295,8 +4352,8 @@
         });
         if (changed) {
           saveSurveyResponses();
-          renderDailySurveysUI();
         }
+        renderDailySurveysUI();
       } catch (_) {}
     }
 
@@ -4317,28 +4374,76 @@
     function renderDailySurveysUI() {
       const mount = document.getElementById('dailySurveysGridMount');
       const dailySurveys = getDailySurveys();
+      const chipEl = document.getElementById('surveysDailyLimitChip');
+      const bannerEl = document.getElementById('surveysNoRechargeBanner');
+      const bannerTextEl = document.getElementById('surveysNoRechargeBannerText');
+      const hasRecharge = hasUserApprovedRecharge();
+      const completedToday = getCompletedSurveysTodayCount();
+      const quotaLocked = isDailySurveyQuotaReached();
+
+      if (userState && userState.isLoggedIn && !hasRecharge) {
+        if (bannerEl) bannerEl.style.display = 'flex';
+        if (quotaLocked) {
+          if (chipEl) {
+            chipEl.textContent = '🔒 1/1 Sin Recarga Completada Hoy';
+            chipEl.style.background = 'rgba(255, 183, 0, 0.14)';
+            chipEl.style.color = '#ffb700';
+            chipEl.style.borderColor = 'rgba(255, 183, 0, 0.38)';
+          }
+          if (bannerTextEl) {
+            bannerTextEl.innerHTML = '🔒 <strong>Límite diario sin recarga alcanzado (1/1):</strong> Ya completaste tu encuesta gratuita de hoy. Realiza tu <strong>primera recarga</strong> para desbloquear las <strong>4 encuestas restantes</strong> (+200 💎 adicionales hoy).';
+          }
+        } else {
+          if (chipEl) {
+            chipEl.textContent = '● 1 Gratuita Hoy (5 con Recarga)';
+            chipEl.style.background = 'rgba(0, 231, 1, 0.12)';
+            chipEl.style.color = '#00e701';
+            chipEl.style.borderColor = 'rgba(0, 231, 1, 0.25)';
+          }
+          if (bannerTextEl) {
+            bannerTextEl.innerHTML = '🎁 <strong>Cuenta sin primera recarga:</strong> Puedes responder <strong>1 encuesta por día</strong> (+50 💎). Realiza tu primera recarga para desbloquear las <strong>5 encuestas diarias</strong>.';
+          }
+        }
+      } else {
+        if (bannerEl) bannerEl.style.display = 'none';
+        if (chipEl) {
+          const rem = Math.max(0, 5 - completedToday);
+          chipEl.textContent = userState && userState.isLoggedIn ? `● ${rem}/5 Disponibles Hoy` : '● 5 Disponibles Hoy';
+          chipEl.style.background = 'rgba(0, 231, 1, 0.12)';
+          chipEl.style.color = '#00e701';
+          chipEl.style.borderColor = 'rgba(0, 231, 1, 0.25)';
+        }
+      }
 
       if (!mount) return;
       mount.innerHTML = '';
 
       dailySurveys.forEach((survey, index) => {
         const completed = isSurveyCompletedToday(survey.id);
+        const lockedNoRecharge = !completed && quotaLocked;
         const bg = getSurveyGradient(survey.categoria);
 
+        const badgeBg = completed ? '#00e701' : '#ffb700';
+        const badgeText = completed ? '✓ LISTA' : (lockedNoRecharge ? '🔒 CON RECARGA' : '+50 💎');
+        const overlayBtnBg = lockedNoRecharge ? '#ffb700' : '#00e701';
+        const overlayBtnLabel = completed ? '✓ YA COMPLETADA' : (lockedNoRecharge ? '🔒 REQUIERE 1RA RECARGA' : '▶ RESPONDER');
+        const actionIcon = completed ? '✓' : (lockedNoRecharge ? '🔒' : '📋');
+        const actionLabel = completed ? 'Encuesta Completada' : (lockedNoRecharge ? 'Desbloquear con 1ra Recarga' : 'Responder Encuesta');
+
         const card = document.createElement('div');
-        card.className = `game-card-dash survey-card-dash ${completed ? 'completed' : ''}`;
+        card.className = `game-card-dash survey-card-dash ${completed ? 'completed' : ''} ${lockedNoRecharge ? 'locked-no-recharge' : ''}`;
         card.innerHTML = `
           <div class="game-thumb-dash" style="background: ${bg};">
             <div style="font-size: 3rem;">${survey.categoria_icono || '📋'}</div>
-            <span class="game-badge-dash" style="background: ${completed ? '#00e701' : '#ffb700'}; color: #000000 !important; font-weight: 900; font-size: 0.72rem;">
-              ${completed ? '✓ LISTA' : '+50 💎'}
+            <span class="game-badge-dash" style="background: ${badgeBg}; color: #000000 !important; font-weight: 900; font-size: 0.72rem;">
+              ${badgeText}
             </span>
             <div class="survey-card-cat-badge">
               ${survey.categoria}
             </div>
             <div class="game-overlay-dash">
-              <button class="btn btn-deposit btn-start-survey" data-id="${survey.id}" style="padding: 0.6rem 1.35rem; font-size: 0.82rem; font-weight: 900; color: #000000 !important; background: #00e701 !important;">
-                ${completed ? '✓ YA COMPLETADA' : '▶ RESPONDER'}
+              <button class="btn btn-deposit btn-start-survey" data-id="${survey.id}" style="padding: 0.6rem 1.35rem; font-size: 0.82rem; font-weight: 900; color: #000000 !important; background: ${overlayBtnBg} !important;">
+                ${overlayBtnLabel}
               </button>
             </div>
           </div>
@@ -4353,8 +4458,8 @@
               </strong>
             </div>
             <button class="survey-btn-action btn-start-survey" data-id="${survey.id}">
-              <span>${completed ? '✓' : '📋'}</span>
-              <span>${completed ? 'Encuesta Completada' : 'Responder Encuesta'}</span>
+              <span>${actionIcon}</span>
+              <span>${actionLabel}</span>
             </button>
           </div>
         `;
@@ -4391,6 +4496,10 @@
       }
       if (isSurveyCompletedToday(surveyId)) {
         showToast('Encuesta Completada', 'Ya completaste esta encuesta en el día de hoy.', 'error');
+        return;
+      }
+      if (isDailySurveyQuotaReached()) {
+        showToast('Límite Diario Sin Recarga', 'Sin primera recarga solo puedes responder 1 encuesta por día. Realiza tu primera recarga para desbloquear las 5 encuestas diarias.', 'error');
         return;
       }
       const allSurveys = window.PANDA_ENCUESTAS_DATA || [];
@@ -4527,8 +4636,16 @@
           showToast('Encuesta Ya Completada', (encData && encData.error) || 'Ya habías completado esta encuesta en el día de hoy.', 'error');
           return;
         }
+        if (encRes.status === 403 && encData && (encData.error === 'LIMITE_DIARIO_SIN_RECARGA' || encData.requiere_recarga)) {
+          document.getElementById('takeSurveyModal')?.classList.remove('open');
+          await syncCompletedSurveysFromBackend();
+          await syncBackendProfile();
+          renderDailySurveysUI();
+          showToast('Límite Diario Sin Recarga', encData.message || 'Sin una primera recarga solo puedes responder 1 encuesta por día.', 'error');
+          return;
+        }
         if (!encRes.ok) {
-          showToast('Encuesta No Registrada', (encData && encData.error) || 'No se pudo enviar la encuesta. Verifica tu sesión.', 'error');
+          showToast('Encuesta No Registrada', (encData && (encData.message || encData.error)) || 'No se pudo enviar la encuesta. Verifica tu sesión.', 'error');
           return;
         }
         const serverReward = Number((encData && encData.recompensa_diamantes) || 50);
