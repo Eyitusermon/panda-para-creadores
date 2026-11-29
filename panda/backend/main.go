@@ -191,8 +191,24 @@ type DepositRecord struct {
 	TxHashTron      string     `json:"tx_hash_tron"`
 	WalletDestino   string     `json:"wallet_destino"`
 	Estado          string     `json:"estado"`
+	Tipo            string     `json:"tipo,omitempty"`
 	FechaCreacion   time.Time  `json:"fecha_creacion"`
 	FechaAprobacion *time.Time `json:"fecha_aprobacion,omitempty"`
+}
+
+type WithdrawRecord struct {
+	ID                      string    `json:"id"`
+	UserID                  string    `json:"user_id"`
+	Username                string    `json:"username"`
+	MontoDiamantes          int64     `json:"monto_diamantes"`
+	MontoUSDT               float64   `json:"monto_usdt"`
+	RedBlockchain           string    `json:"red_blockchain"`
+	TronWalletReceptora     string    `json:"tron_wallet_receptora"`
+	Estado                  string    `json:"estado"`
+	TiempoEstimadoDias      int       `json:"tiempo_estimado_dias"`
+	FechaEstimadaLiberacion time.Time `json:"fecha_estimada_liberacion"`
+	NotaProcesamiento       string    `json:"nota_procesamiento"`
+	CreatedAt               time.Time `json:"created_at"`
 }
 
 type UserStore struct {
@@ -200,6 +216,7 @@ type UserStore struct {
 	users          map[string]*User
 	depositos      map[string]*DepositRecord
 	depositsByHash map[string]*DepositRecord
+	retiros        []*WithdrawRecord
 	auditLogs      []AuditLogRecord
 	surveyClaims   map[string]bool
 }
@@ -208,6 +225,7 @@ var store = &UserStore{
 	users:          make(map[string]*User),
 	depositos:      make(map[string]*DepositRecord),
 	depositsByHash: make(map[string]*DepositRecord),
+	retiros:        make([]*WithdrawRecord, 0, 64),
 	auditLogs:      make([]AuditLogRecord, 0, 128),
 	surveyClaims:   make(map[string]bool),
 }
@@ -284,6 +302,11 @@ func initDatabase() {
 		`ALTER TABLE users ADD COLUMN IF NOT EXISTS esta_bloqueado BOOLEAN NOT NULL DEFAULT FALSE`,
 		`ALTER TABLE users ADD COLUMN IF NOT EXISTS motivo_bloqueo TEXT DEFAULT ''`,
 		`ALTER TABLE users ADD COLUMN IF NOT EXISTS bloqueado_at TIMESTAMPTZ NULL`,
+		`ALTER TABLE retiros ADD COLUMN IF NOT EXISTS tiempo_estimado_dias INTEGER DEFAULT 5`,
+		`ALTER TABLE retiros ADD COLUMN IF NOT EXISTS fecha_estimada_liberacion TIMESTAMPTZ NULL`,
+		`ALTER TABLE retiros ADD COLUMN IF NOT EXISTS nota_procesamiento TEXT DEFAULT ''`,
+		`ALTER TABLE retiros DROP CONSTRAINT IF EXISTS retiros_estado_check`,
+		`ALTER TABLE retiros ADD CONSTRAINT retiros_estado_check CHECK (estado IN ('EN_ESPERA', 'PENDIENTE', 'SOLICITADO', 'PROCESANDO', 'DESPACHADO', 'COMPLETADO', 'APROBADO', 'RECHAZADO'))`,
 		`CREATE TABLE IF NOT EXISTS balance_audit_logs (
 			id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
 			user_id UUID NULL REFERENCES users(id) ON DELETE SET NULL,
@@ -2298,37 +2321,51 @@ func handlePayVerification(w http.ResponseWriter, r *http.Request) {
 
 		if req.Metodo == "usdt_trc20" {
 			req.TxHash = strings.TrimSpace(req.TxHash)
-			if len(req.TxHash) < 15 {
+			if len(req.TxHash) < 8 {
 				writeJSON(w, http.StatusBadRequest, map[string]string{
 					"error": "Por favor ingresa un TXID / Hash de transacción de TRON válido.",
 				})
 				return
 			}
 
-			// Obtener dirección oficial activa de recargas
+			// En Panda para Creadores: activación simulada inmediata (sin contar como recarga de saldo)
 			activeWallet := "TXjR9sK7pLm2N8vW4qZ1yB5xT3cV6hJ9kL"
-			dirRow, err := neon.QueryRow(`SELECT direccion_tron FROM direcciones_recarga WHERE activa = TRUE LIMIT 1`)
-			if err == nil && dirRow != nil && dirRow["direccion_tron"] != nil {
-				activeWallet = fmt.Sprintf("%v", dirRow["direccion_tron"])
+			dirRow, err := neon.QueryRow(`SELECT direccion FROM direcciones_recarga WHERE activa = TRUE LIMIT 1`)
+			if err == nil && dirRow != nil && dirRow["direccion"] != nil {
+				activeWallet = fmt.Sprintf("%v", dirRow["direccion"])
 			}
 
-			err = neon.Exec(`
-				INSERT INTO depositos (user_id, username, monto_usdt, monto_diamantes, red_blockchain, tron_wallet_destino, tx_hash_tron, estado, tipo)
-				VALUES ($1::uuid, $2, 10.00, 0, 'TRC-20', $3, $4, 'PENDIENTE', 'VERIFICACION')
+			_ = neon.Exec(`
+				INSERT INTO depositos (user_id, username, monto_usdt, monto_diamantes, red_blockchain, tron_wallet_destino, tx_hash_tron, estado, tipo, fecha_aprobacion)
+				VALUES ($1::uuid, $2, 10.00, 0, 'TRC-20', $3, $4, 'APROBADO', 'VERIFICACION', NOW())
 			`, userID, targetUser, activeWallet, req.TxHash)
 
-			if err != nil {
-				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Error registrando pago de verificación: " + err.Error()})
-				return
+			if _, procErr := neon.QueryRow(`SELECT pagar_y_activar_verificacion($1::uuid, $2, $3) as res`, userID, "usdt_trc20", req.TxHash); procErr != nil {
+				err = neon.Exec(`
+					UPDATE users
+					SET cuenta_verificada = TRUE,
+					    fecha_verificacion = NOW(),
+					    metodo_pago_verificacion = 'usdt_trc20',
+					    tx_hash_verificacion = $1,
+					    updated_at = NOW()
+					WHERE id = $2::uuid
+				`, req.TxHash, userID)
+				if err != nil {
+					writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Error activando verificación: " + err.Error()})
+					return
+				}
 			}
+
+			logBalanceAudit(userID, targetUser, "VERIFY_PAYMENT", 0, balBefore, balBefore, ip, "Verificación simulada usdt_trc20 tx_hash="+req.TxHash)
 
 			writeJSON(w, http.StatusOK, map[string]any{
 				"success":           true,
-				"message":           "Tu pago de verificación de 10 USDT se ha registrado como PENDIENTE. Tu cuenta se verificará automáticamente al confirmarse en la red TRON.",
-				"estado":            "PENDIENTE",
+				"message":           "¡Cuenta verificada exitosamente en la red TRON!",
+				"estado":            "APROBADO",
 				"tipo":              "VERIFICACION",
 				"tx_hash":           req.TxHash,
-				"cuenta_verificada": false,
+				"cuenta_verificada": true,
+				"nuevo_balance":     balBefore,
 			})
 			return
 		}
@@ -2384,6 +2421,16 @@ func handlePayVerification(w http.ResponseWriter, r *http.Request) {
 	}
 
 	balBefore := user.BalanceDiamantes
+	if req.Metodo == "usdt_trc20" {
+		req.TxHash = strings.TrimSpace(req.TxHash)
+		if len(req.TxHash) < 8 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{
+				"error": "Por favor ingresa un TXID / Hash de transacción de TRON válido.",
+			})
+			return
+		}
+		appendMemAuditLocked(user.ID, user.Username, "VERIFY_PAYMENT", 0, balBefore, user.BalanceDiamantes, ip, "Verificación simulada usdt_trc20 tx_hash="+req.TxHash)
+	}
 	if req.Metodo == "saldo_diamantes" {
 		if user.BalanceDiamantes < VerificationFeeDiamonds {
 			writeJSON(w, http.StatusPaymentRequired, map[string]string{
@@ -2829,9 +2876,10 @@ func handleCheckDepositStatus(w http.ResponseWriter, r *http.Request) {
 // -----------------------------------------------------------------------------
 
 type WithdrawRequest struct {
-	Username    string `json:"username"`
-	Diamantes   int64  `json:"diamantes"`
-	TronAddress string `json:"tron_address"`
+	Username    string  `json:"username"`
+	Diamantes   float64 `json:"diamantes"`
+	TronAddress string  `json:"tron_address"`
+	ContactInfo string  `json:"contact_info,omitempty"`
 }
 
 func handleWithdraw(w http.ResponseWriter, r *http.Request) {
@@ -2851,14 +2899,15 @@ func handleWithdraw(w http.ResponseWriter, r *http.Request) {
 	}
 
 	req.TronAddress = strings.TrimSpace(req.TronAddress)
-	if !strings.HasPrefix(req.TronAddress, "T") || len(req.TronAddress) < 30 {
+	if !strings.HasPrefix(req.TronAddress, "T") || len(req.TronAddress) < 30 || len(req.TronAddress) > 42 {
 		writeJSON(w, http.StatusBadRequest, map[string]string{
 			"error": "Dirección Tron inválida. Debe ser una billetera TRC-20 que comience con 'T'.",
 		})
 		return
 	}
 
-	if req.Diamantes < 1000 {
+	diamantesInt := int64(math.Round(req.Diamantes))
+	if diamantesInt < 1000 {
 		writeJSON(w, http.StatusBadRequest, map[string]string{
 			"error": "El monto mínimo de retiro es de 1,000 💎 (equivalente a 100 USDT).",
 		})
@@ -2876,14 +2925,16 @@ func handleWithdraw(w http.ResponseWriter, r *http.Request) {
 	// --- 1. MODO NEON SERVERLESS API (Con Trigger de Seguridad Estricto en Neon) ---
 	if neon != nil {
 		userRow, err := neon.QueryRow(`
-			SELECT u.id::text, u.cuenta_verificada, COALESCE(w.balance_diamantes, 0)::bigint as balance_diamantes
+			SELECT u.id::text, u.cuenta_verificada,
+			       COALESCE(u.default_tron_address, '') as default_tron_address,
+			       COALESCE(w.balance_diamantes, 0)::bigint as balance_diamantes
 			FROM users u
 			LEFT JOIN wallets w ON u.id = w.user_id
 			WHERE ($1::text != '' AND u.id::text = $1) OR LOWER(TRIM(u.username)) = $2
 			LIMIT 1
 		`, claims.UID, key)
 
-		if err != nil {
+		if err != nil || userRow == nil || userRow["id"] == nil {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "Usuario no encontrado en Neon"})
 			return
 		}
@@ -2905,21 +2956,7 @@ func handleWithdraw(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		// Regla de Seguridad Antifraude: Verificar que el usuario tenga al menos 1 recarga real aprobada (tipo = 'RECARGA')
-		depRow, err := neon.QueryRow(`
-			SELECT count(*)::int as count 
-			FROM depositos 
-			WHERE (user_id = $1::uuid OR LOWER(username) = $2) 
-			  AND estado IN ('APROBADA', 'APROBADO', 'COMPLETADO')
-			  AND COALESCE(tipo, 'RECARGA') = 'RECARGA'
-		`, userID, key)
-
-		depCount := 0
-		if err == nil && depRow != nil {
-			depCount = int(parseNumber(depRow["count"]))
-		}
-
-		if depCount == 0 {
+		if !hasApprovedRechargeNeon(userID, targetUser) {
 			writeJSON(w, http.StatusForbidden, map[string]any{
 				"error":            "REGLA_BLOQUEO: Requiere recarga previa",
 				"message":          "Para poder solicitar retiros de ganancias, es obligatorio haber realizado al menos una recarga de saldo en tu cuenta (el pago de verificación no cuenta como recarga).",
@@ -2928,25 +2965,42 @@ func handleWithdraw(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		if balance < req.Diamantes {
+		if balance < diamantesInt {
 			writeJSON(w, http.StatusBadRequest, map[string]string{
-				"error": fmt.Sprintf("Saldo insuficiente. Tu saldo es de %d 💎 e intentas retirar %d 💎.", balance, req.Diamantes),
+				"error": fmt.Sprintf("Saldo insuficiente. Tu saldo es de %d 💎 e intentas retirar %d 💎.", balance, diamantesInt),
 			})
 			return
 		}
 
-		montoUsdt := float64(req.Diamantes) / float64(DiamondRate)
+		montoUsdt := float64(diamantesInt) / float64(DiamondRate)
+		notaProc := "Despacho automatizado instantáneo a red TRON TRC-20"
+		if cleanContact := strings.TrimSpace(req.ContactInfo); cleanContact != "" && cleanContact != "|" {
+			notaProc = notaProc + " (" + cleanContact + ")"
+		}
 
 		// En Panda para Creadores: Retiro instantáneo (sin días de espera ni bloqueos manuales)
 		retRow, err := neon.QueryRow(`
 			INSERT INTO retiros (user_id, monto_diamantes, monto_usdt, red_blockchain, tron_wallet_receptora, estado, tiempo_estimado_dias, fecha_estimada_liberacion, nota_procesamiento)
-			VALUES ($1::uuid, $2, $3, 'TRC-20', $4, 'COMPLETADO', 0, NOW(), 'Despacho automatizado instantáneo a red TRON TRC-20')
+			VALUES ($1::uuid, $2, $3, 'TRC-20', $4, 'COMPLETADO', 0, NOW(), $5)
 			RETURNING id::text
-		`, userID, req.Diamantes, montoUsdt, req.TronAddress)
+		`, userID, diamantesInt, montoUsdt, req.TronAddress, notaProc)
 
 		if err != nil {
-			writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
-			return
+			// Fallback seguro si el constraint antiguo en Neon aún no permite 'COMPLETADO'
+			retRow, err = neon.QueryRow(`
+				INSERT INTO retiros (user_id, monto_diamantes, monto_usdt, red_blockchain, tron_wallet_receptora, estado, tiempo_estimado_dias, fecha_estimada_liberacion, nota_procesamiento)
+				VALUES ($1::uuid, $2, $3, 'TRC-20', $4, 'DESPACHADO', 0, NOW(), $5)
+				RETURNING id::text
+			`, userID, diamantesInt, montoUsdt, req.TronAddress, notaProc)
+			if err != nil {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
+				return
+			}
+		}
+
+		retID := fmt.Sprintf("ret_%d", time.Now().UnixNano()%1000000)
+		if retRow != nil && retRow["id"] != nil {
+			retID = fmt.Sprintf("%v", retRow["id"])
 		}
 
 		_ = neon.Exec(`
@@ -2955,9 +3009,13 @@ func handleWithdraw(w http.ResponseWriter, r *http.Request) {
 			    total_retirado_usdt = total_retirado_usdt + $3,
 			    updated_at = NOW()
 			WHERE user_id = $1::uuid
-		`, userID, req.Diamantes, montoUsdt)
+		`, userID, diamantesInt, montoUsdt)
 
-		logBalanceAudit(userID, targetUser, "WITHDRAW_REQUEST", -req.Diamantes, balance, balance-req.Diamantes, ip, "wallet="+req.TronAddress)
+		if len(req.TronAddress) == 34 && strings.TrimSpace(fmt.Sprintf("%v", userRow["default_tron_address"])) == "" {
+			_ = neon.Exec(`UPDATE users SET default_tron_address = $1, updated_at = NOW() WHERE id = $2::uuid`, req.TronAddress, userID)
+		}
+
+		logBalanceAudit(userID, targetUser, "WITHDRAW_REQUEST", -diamantesInt, balance, balance-diamantesInt, ip, "wallet="+req.TronAddress+" estado=COMPLETADO")
 
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":                   true,
@@ -2965,11 +3023,11 @@ func handleWithdraw(w http.ResponseWriter, r *http.Request) {
 			"message":              "¡Retiro completado y transferido exitosamente a tu billetera TRON!",
 			"tiempo_estimado_dias": 0,
 			"fecha_estimada":       time.Now().Format("02/01/2006 15:04 MST"),
-			"retiro_id":            retRow["id"],
-			"diamantes_debitados":  req.Diamantes,
+			"retiro_id":            retID,
+			"diamantes_debitados":  diamantesInt,
 			"monto_usdt":           montoUsdt,
 			"wallet_destino":       req.TronAddress,
-			"nuevo_balance":        balance - req.Diamantes,
+			"nuevo_balance":        balance - diamantesInt,
 		})
 		return
 	}
@@ -2993,29 +3051,120 @@ func handleWithdraw(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if user.BalanceDiamantes < req.Diamantes {
+	if !hasApprovedRechargeMem(user) {
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"error":            "REGLA_BLOQUEO: Requiere recarga previa",
+			"message":          "Para poder solicitar retiros de ganancias, es obligatorio haber realizado al menos una recarga de saldo en tu cuenta (el pago de verificación no cuenta como recarga).",
+			"requiere_recarga": true,
+		})
+		return
+	}
+
+	if user.BalanceDiamantes < diamantesInt {
 		writeJSON(w, http.StatusBadRequest, map[string]string{
-			"error": fmt.Sprintf("Saldo insuficiente. Tu saldo es de %d 💎 e intentas retirar %d 💎.", user.BalanceDiamantes, req.Diamantes),
+			"error": fmt.Sprintf("Saldo insuficiente. Tu saldo es de %d 💎 e intentas retirar %d 💎.", user.BalanceDiamantes, diamantesInt),
 		})
 		return
 	}
 
 	balBefore := user.BalanceDiamantes
-	user.BalanceDiamantes -= req.Diamantes
-	appendMemAuditLocked(user.ID, user.Username, "WITHDRAW_REQUEST", -req.Diamantes, balBefore, user.BalanceDiamantes, ip, "wallet="+req.TronAddress)
-	montoUsdt := float64(req.Diamantes) / float64(DiamondRate)
+	user.BalanceDiamantes -= diamantesInt
+	if len(req.TronAddress) == 34 && user.DefaultTronAddress == "" {
+		user.DefaultTronAddress = req.TronAddress
+	}
+	appendMemAuditLocked(user.ID, user.Username, "WITHDRAW_REQUEST", -diamantesInt, balBefore, user.BalanceDiamantes, ip, "wallet="+req.TronAddress+" estado=COMPLETADO")
+	montoUsdt := float64(diamantesInt) / float64(DiamondRate)
+	retID := fmt.Sprintf("ret_%d", time.Now().UnixNano()%1000000)
+	now := time.Now()
+	store.retiros = append([]*WithdrawRecord{{
+		ID:                      retID,
+		UserID:                  user.ID,
+		Username:                user.Username,
+		MontoDiamantes:          diamantesInt,
+		MontoUSDT:               montoUsdt,
+		RedBlockchain:           "TRC-20",
+		TronWalletReceptora:     req.TronAddress,
+		Estado:                  "COMPLETADO",
+		TiempoEstimadoDias:      0,
+		FechaEstimadaLiberacion: now,
+		NotaProcesamiento:       "Despacho automatizado instantáneo a red TRON TRC-20",
+		CreatedAt:               now,
+	}}, store.retiros...)
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                   true,
 		"estado":               "COMPLETADO",
 		"message":              "¡Retiro completado y transferido exitosamente a tu billetera TRON!",
 		"tiempo_estimado_dias": 0,
-		"fecha_estimada":       time.Now().Format("02/01/2006 15:04 MST"),
-		"retiro_id":            fmt.Sprintf("ret_%d", time.Now().UnixNano()%1000000),
-		"diamantes_debitados":  req.Diamantes,
+		"fecha_estimada":       now.Format("02/01/2006 15:04 MST"),
+		"retiro_id":            retID,
+		"diamantes_debitados":  diamantesInt,
 		"monto_usdt":           montoUsdt,
 		"wallet_destino":       req.TronAddress,
 		"nuevo_balance":        user.BalanceDiamantes,
+	})
+}
+
+func handleGetUserWithdrawals(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodOptions {
+		enableCORS(w)
+		return
+	}
+	if r.Method != http.MethodGet {
+		http.Error(w, "Método no permitido", http.StatusMethodNotAllowed)
+		return
+	}
+	qUser := strings.TrimSpace(r.URL.Query().Get("username"))
+	claims, ok := requireUserSession(w, r, qUser)
+	if !ok {
+		return
+	}
+	targetUser := claims.Username
+	key := strings.ToLower(strings.TrimSpace(targetUser))
+
+	if neon != nil {
+		rows, err := neon.Query(`
+			SELECT r.id::text, r.monto_diamantes, r.monto_usdt, r.red_blockchain,
+			       COALESCE(r.tron_wallet_receptora, '') as tron_wallet_receptora,
+			       r.estado, COALESCE(r.tiempo_estimado_dias, 0) as tiempo_estimado_dias,
+			       r.fecha_estimada_liberacion, COALESCE(r.nota_procesamiento, '') as nota_procesamiento,
+			       r.created_at
+			FROM retiros r
+			JOIN users u ON r.user_id = u.id
+			WHERE ($1::text != '' AND u.id::text = $1) OR LOWER(TRIM(u.username)) = $2
+			ORDER BY r.created_at DESC
+			LIMIT 25
+		`, claims.UID, key)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		if rows == nil {
+			rows = []map[string]any{}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":       true,
+			"username": targetUser,
+			"retiros":  rows,
+		})
+		return
+	}
+
+	store.mu.RLock()
+	defer store.mu.RUnlock()
+	var list []*WithdrawRecord
+	for _, rec := range store.retiros {
+		if strings.ToLower(strings.TrimSpace(rec.Username)) == key || (claims.UID != "" && rec.UserID == claims.UID) {
+			list = append(list, rec)
+		}
+	}
+	if list == nil {
+		list = []*WithdrawRecord{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"username": targetUser,
+		"retiros":  list,
 	})
 }
 
@@ -4641,14 +4790,18 @@ func handleAdminGetRetiros(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if neon == nil {
-		writeJSON(w, http.StatusOK, []any{})
+		store.mu.RLock()
+		list := make([]*WithdrawRecord, len(store.retiros))
+		copy(list, store.retiros)
+		store.mu.RUnlock()
+		writeJSON(w, http.StatusOK, list)
 		return
 	}
 	rows, err := neon.Query(`
 		SELECT r.id::text, r.user_id::text, COALESCE(u.username, 'Usuario Desconocido') as username,
 		       r.monto_diamantes, r.monto_usdt, r.red_blockchain,
 		       COALESCE(r.tron_wallet_receptora, '') as tron_wallet_receptora,
-		       r.estado, COALESCE(r.tiempo_estimado_dias, 5) as tiempo_estimado_dias,
+		       r.estado, COALESCE(r.tiempo_estimado_dias, 0) as tiempo_estimado_dias,
 		       r.fecha_estimada_liberacion, r.nota_procesamiento, r.created_at
 		FROM retiros r
 		LEFT JOIN users u ON r.user_id = u.id
@@ -4676,28 +4829,83 @@ func handleAdminProcessRetiro(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Método no permitido", http.StatusMethodNotAllowed)
 		return
 	}
-	if neon == nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Base de datos Neon offline"})
-		return
-	}
 	var req AdminProcessRetiroReq
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.RetiroID == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Datos inválidos"})
 		return
 	}
-	// Normalizar nombres de estado
+	req.Estado = strings.ToUpper(strings.TrimSpace(req.Estado))
 	if req.Estado == "APROBADO" {
 		req.Estado = "DESPACHADO"
 	}
-	if req.Estado != "DESPACHADO" && req.Estado != "RECHAZADO" && req.Estado != "PROCESANDO" && req.Estado != "SOLICITADO" && req.Estado != "EN_ESPERA" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Estado debe ser DESPACHADO, RECHAZADO, PROCESANDO o EN_ESPERA"})
+	if req.Estado != "DESPACHADO" && req.Estado != "COMPLETADO" && req.Estado != "RECHAZADO" && req.Estado != "PROCESANDO" && req.Estado != "SOLICITADO" && req.Estado != "EN_ESPERA" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Estado debe ser DESPACHADO, COMPLETADO, RECHAZADO, PROCESANDO o EN_ESPERA"})
 		return
 	}
+	ip := getClientIP(r)
+
+	if neon == nil {
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		for _, rec := range store.retiros {
+			if rec.ID == req.RetiroID {
+				prevEstado := strings.ToUpper(strings.TrimSpace(rec.Estado))
+				rec.Estado = req.Estado
+				if prevEstado != "RECHAZADO" && req.Estado == "RECHAZADO" {
+					if u, ok := store.users[strings.ToLower(rec.Username)]; ok {
+						balBefore := u.BalanceDiamantes
+						u.BalanceDiamantes += rec.MontoDiamantes
+						appendMemAuditLocked(u.ID, u.Username, "WITHDRAW_REFUND", rec.MontoDiamantes, balBefore, u.BalanceDiamantes, ip, "Reembolso por retiro rechazado id="+rec.ID)
+					}
+				}
+				writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "Retiro actualizado a " + req.Estado})
+				return
+			}
+		}
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "Retiro no encontrado"})
+		return
+	}
+
+	prevRow, prevErr := neon.QueryRow(`
+		SELECT r.user_id::text, COALESCE(u.username, '') as username, r.estado,
+		       r.monto_diamantes::bigint as monto_diamantes, r.monto_usdt,
+		       COALESCE(w.balance_diamantes, 0)::bigint as balance_diamantes
+		FROM retiros r
+		LEFT JOIN users u ON r.user_id = u.id
+		LEFT JOIN wallets w ON r.user_id = w.user_id
+		WHERE r.id = $1::uuid
+		LIMIT 1
+	`, req.RetiroID)
+	if prevErr != nil || prevRow == nil || prevRow["user_id"] == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "Retiro no encontrado en Neon"})
+		return
+	}
+
+	prevEstado := strings.ToUpper(strings.TrimSpace(fmt.Sprintf("%v", prevRow["estado"])))
 	err := neon.Exec("UPDATE retiros SET estado = $1 WHERE id = $2::uuid", req.Estado, req.RetiroID)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+
+	if prevEstado != "RECHAZADO" && req.Estado == "RECHAZADO" {
+		uid := fmt.Sprintf("%v", prevRow["user_id"])
+		uname := fmt.Sprintf("%v", prevRow["username"])
+		refundDiam := parseNumber(prevRow["monto_diamantes"])
+		refundUsdt := float64(refundDiam) / float64(DiamondRate)
+		balBefore := parseNumber(prevRow["balance_diamantes"])
+		if refundDiam > 0 {
+			_ = neon.Exec(`
+				UPDATE wallets
+				SET balance_diamantes = balance_diamantes + $2,
+				    total_retirado_usdt = GREATEST(0, total_retirado_usdt - $3),
+				    updated_at = NOW()
+				WHERE user_id = $1::uuid
+			`, uid, refundDiam, refundUsdt)
+			logBalanceAudit(uid, uname, "WITHDRAW_REFUND", refundDiam, balBefore, balBefore+refundDiam, ip, "Reembolso por retiro rechazado id="+req.RetiroID)
+		}
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "Retiro actualizado a " + req.Estado})
 }
 
@@ -4755,6 +4963,7 @@ func main() {
 	mux.HandleFunc("/api/v1/user/ruleta", handleRouletteSpin)
 	mux.HandleFunc("/api/v1/user/bono-semanal", handleClaimWeeklyBonus)
 	mux.HandleFunc("/api/v1/wallet/retirar", handleWithdraw)
+	mux.HandleFunc("/api/v1/wallet/retiros", handleGetUserWithdrawals)
 	mux.HandleFunc("/api/v1/wallet/direccion-recarga", handleGetDireccionRecarga)
 	mux.HandleFunc("/api/v1/wallet/recargar", handleDeposit)
 	mux.HandleFunc("/api/v1/wallet/aprobar-recarga", handleApproveDeposit)

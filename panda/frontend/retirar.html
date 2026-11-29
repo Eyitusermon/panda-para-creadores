@@ -1172,6 +1172,15 @@
 
     </div>
 
+    <!-- HISTORIAL RECIENTE DE RETIROS DEL USUARIO -->
+    <section id="userWithdrawHistoryCard" class="step-card" style="display: none; margin-top: 1.5rem;">
+      <div class="step-header" style="margin-bottom: 0.75rem;">
+        <div class="step-num-pill">✓</div>
+        <div class="step-title">Mis Retiros Recientes (Red TRON TRC-20)</div>
+      </div>
+      <div id="userWithdrawHistoryList" style="display: flex; flex-direction: column; gap: 0.65rem;"></div>
+    </section>
+
   </main>
 
   <!-- MODAL DE PROCESAMIENTO BLOCKCHAIN TRC-20 -->
@@ -1428,6 +1437,18 @@
       console.log('Using default guest state');
     }
 
+    async function fetchWithRetry(url, options) {
+      try {
+        return await fetch(url, options);
+      } catch (firstErr) {
+        try {
+          await fetch(`${API_BASE}/health`, { method: 'GET', cache: 'no-store' });
+        } catch (_) {}
+        await new Promise((resolve) => setTimeout(resolve, 1200));
+        return await fetch(url, options);
+      }
+    }
+
     async function syncBackendProfile() {
       if (!userState || !userState.username || userState.isLoggedIn === false) return;
       try {
@@ -1436,10 +1457,9 @@
             if (typeof populateProfileFields === 'function') populateProfileFields();
             const topNavEl = document.getElementById('topNavDiamonds');
             if (topNavEl) topNavEl.textContent = userState.balance.toLocaleString('en-US') + ' 💎';
-            const availEl = document.getElementById('availableDiamondsDisplay');
-            if (availEl) availEl.textContent = userState.balance.toLocaleString('en-US') + ' 💎';
-            const maxUsdtEl = document.getElementById('maxUsdtAvailable');
-            if (maxUsdtEl) maxUsdtEl.textContent = '≈ ' + (userState.balance / DIAMOND_RATE).toFixed(2) + ' USDT';
+            const maxAvailEl = document.getElementById('lblMaxAvailable');
+            if (maxAvailEl) maxAvailEl.textContent = userState.balance.toLocaleString('en-US') + ' 💎';
+            if (typeof updatePreview === 'function') updatePreview();
             renderVerificationStatus();
           });
           return;
@@ -1606,7 +1626,7 @@
 
       let verifyRespData = null;
       try {
-        const res = await fetch(`${API_BASE}/user/pagar-verificacion`, {
+        const res = await fetchWithRetry(`${API_BASE}/user/pagar-verificacion`, {
           method: 'POST',
           headers: window.pandaGetAuthHeaders ? window.pandaGetAuthHeaders() : { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -1616,6 +1636,9 @@
           })
         });
         verifyRespData = await res.json().catch(() => null);
+        if (window.pandaHandleUnauthorizedResponse && window.pandaHandleUnauthorizedResponse(res, verifyRespData)) {
+          return;
+        }
         if (!res.ok || (verifyRespData && (verifyRespData.error || verifyRespData.success === false))) {
           showToast('Error de Verificación', (verifyRespData && verifyRespData.error) || 'No se pudo activar la verificación.', 'error');
           return;
@@ -1666,8 +1689,6 @@
             }
             userState.cuenta_verificada = true;
             userState.is_verified = true;
-            userState.primer_deposito_realizado = true;
-            userState.tiene_recarga_aprobada = true;
             userState.fecha_verificacion = new Date().toISOString();
             userState.metodo_verificacion = selectedVerifyMethod;
             localStorage.setItem(storageKey, JSON.stringify(userState));
@@ -1756,9 +1777,61 @@
       });
     });
 
-    // 5. Validación en vivo de la dirección TRON (TRC-20)
+    // 5. Validación en vivo de la dirección TRON (TRC-20) y referencias globales del formulario
+    const inputUsername = document.getElementById('inputUsername');
+    const inputFullName = document.getElementById('inputFullName');
+    const inputEmail = document.getElementById('inputUserEmail');
+    const inputPhone = document.getElementById('inputUserPhone');
     const inputAddress = document.getElementById('inputRecipientTronAddress');
     const addressStatusPill = document.getElementById('addressStatusPill');
+
+    async function persistWithdrawProfilePatch(patch) {
+      if (!userState || !userState.username || userState.isLoggedIn === false) return;
+      try {
+        const res = await fetch(`${API_BASE}/user/profile`, {
+          method: 'PUT',
+          headers: window.pandaGetAuthHeaders ? window.pandaGetAuthHeaders() : { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: userState.username, ...patch })
+        });
+        const d = await res.json().catch(() => null);
+        if (res.ok && d && d.token && window.pandaSetAuthToken) {
+          window.pandaSetAuthToken(d.token);
+        }
+      } catch (_) {}
+    }
+
+    async function loadUserWithdrawals() {
+      const card = document.getElementById('userWithdrawHistoryCard');
+      const listEl = document.getElementById('userWithdrawHistoryList');
+      if (!card || !listEl || !userState || !userState.username || userState.isLoggedIn === false) return;
+      try {
+        const res = await fetch(`${API_BASE}/wallet/retiros?username=${encodeURIComponent(userState.username)}`, {
+          headers: window.pandaGetAuthHeaders ? window.pandaGetAuthHeaders() : { 'Content-Type': 'application/json' }
+        });
+        if (!res.ok) return;
+        const data = await res.json().catch(() => null);
+        const rows = Array.isArray(data?.retiros) ? data.retiros : [];
+        if (!rows.length) {
+          card.style.display = 'none';
+          return;
+        }
+        card.style.display = 'flex';
+        listEl.innerHTML = rows.slice(0, 6).map((r) => {
+          const diam = Number(r.monto_diamantes || 0).toLocaleString('en-US');
+          const usdt = Number(r.monto_usdt || 0).toFixed(2);
+          const wallet = String(r.tron_wallet_receptora || '');
+          const shortWallet = wallet.length > 14 ? `${wallet.slice(0, 8)}...${wallet.slice(-6)}` : wallet;
+          const dateStr = r.created_at ? new Date(r.created_at).toLocaleString('es-ES') : '';
+          return `<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.5rem;background:var(--bg-card-inner);border:1px solid var(--border-subtle);border-radius:8px;padding:0.7rem 0.9rem;font-size:0.8rem;">
+            <div>
+              <strong style="color:var(--accent-green);">${usdt} USDT</strong> <span style="color:var(--text-muted);">(${diam} 💎)</span>
+              <div style="font-size:0.72rem;color:var(--text-muted);font-family:monospace;">TRC-20: ${shortWallet} &bull; ${dateStr}</div>
+            </div>
+            <span style="background:rgba(0,231,1,0.14);color:var(--accent-green);border:1px solid rgba(0,231,1,0.35);padding:0.2rem 0.6rem;border-radius:6px;font-size:0.72rem;font-weight:800;">✓ ${r.estado || 'COMPLETADO'}</span>
+          </div>`;
+        }).join('');
+      } catch (_) {}
+    }
 
     function validateRecipientAddress() {
       if (!inputAddress || !addressStatusPill) return;
@@ -1803,12 +1876,6 @@
         }
       } catch (_) {}
 
-      const inputUsername = document.getElementById('inputUsername');
-      const inputFullName = document.getElementById('inputFullName');
-      const inputEmail = document.getElementById('inputUserEmail');
-      const inputPhone = document.getElementById('inputUserPhone');
-      const inputAddr = document.getElementById('inputRecipientTronAddress');
-
       // 1. Alias / Usuario
       if (inputUsername && userState.username) {
         inputUsername.value = userState.username;
@@ -1816,32 +1883,33 @@
 
       // 2. Nombre y Apellido completo guardado en Mi Perfil
       const resolvedName = userState.fullName || userState.full_name || userState.nombre || '';
-      if (inputFullName && resolvedName) {
+      if (inputFullName && resolvedName && document.activeElement !== inputFullName) {
         inputFullName.value = resolvedName;
       }
 
       // 3. Correo Electrónico Registrado
       const resolvedEmail = userState.email || userState.correo || (userState.username ? `${userState.username.toLowerCase()}@pandabet.com` : '');
-      if (inputEmail && resolvedEmail) {
+      if (inputEmail && resolvedEmail && document.activeElement !== inputEmail) {
         inputEmail.value = resolvedEmail;
       }
 
       // 4. Teléfono móvil guardado
       const resolvedPhone = userState.phone || userState.telefono || '';
-      if (inputPhone && resolvedPhone) {
+      if (inputPhone && resolvedPhone && document.activeElement !== inputPhone) {
         inputPhone.value = resolvedPhone;
       }
 
       // 5. Billetera de Retiros (Red TRC-20) guardada en Mi Perfil
       const resolvedAddress = userState.defaultTronAddress || userState.tronAddress || userState.billetera_usdt || userState.walletAddress || userState.wallet_address || '';
-      if (inputAddr && resolvedAddress) {
-        inputAddr.value = resolvedAddress;
+      if (inputAddress && resolvedAddress && document.activeElement !== inputAddress) {
+        inputAddress.value = resolvedAddress;
         validateRecipientAddress();
       }
     }
 
     // Ejecutar inmediatamente al cargar la página
     populateProfileFields();
+    loadUserWithdrawals();
 
     // Sincronizar en tiempo real si el usuario regresa de 'Mi Perfil' o cambia de pestaña
     window.addEventListener('pageshow', populateProfileFields);
@@ -1851,35 +1919,61 @@
     });
 
     // Guardar cambios en Mi Perfil en tiempo real si el usuario los edita en este formulario
-    document.getElementById('inputFullName')?.addEventListener('change', (e) => {
+    inputFullName?.addEventListener('change', (e) => {
       const val = e.target.value.trim();
       if (val) {
-        userState.fullName = val;
-        localStorage.setItem(storageKey, JSON.stringify(userState));
+        window.__PANDA_APPLYING_BACKEND_SYNC__ = true;
+        try {
+          userState.fullName = val;
+          userState.full_name = val;
+          localStorage.setItem(storageKey, JSON.stringify(userState));
+        } finally {
+          window.__PANDA_APPLYING_BACKEND_SYNC__ = false;
+        }
+        persistWithdrawProfilePatch({ full_name: val });
       }
     });
 
-    document.getElementById('inputUserEmail')?.addEventListener('change', (e) => {
+    inputEmail?.addEventListener('change', (e) => {
       const val = e.target.value.trim();
       if (val) {
-        userState.email = val;
-        localStorage.setItem(storageKey, JSON.stringify(userState));
+        window.__PANDA_APPLYING_BACKEND_SYNC__ = true;
+        try {
+          userState.email = val;
+          localStorage.setItem(storageKey, JSON.stringify(userState));
+        } finally {
+          window.__PANDA_APPLYING_BACKEND_SYNC__ = false;
+        }
+        persistWithdrawProfilePatch({ email: val });
       }
     });
 
-    document.getElementById('inputUserPhone')?.addEventListener('change', (e) => {
+    inputPhone?.addEventListener('change', (e) => {
       const val = e.target.value.trim();
       if (val) {
-        userState.phone = val;
-        localStorage.setItem(storageKey, JSON.stringify(userState));
+        window.__PANDA_APPLYING_BACKEND_SYNC__ = true;
+        try {
+          userState.phone = val;
+          localStorage.setItem(storageKey, JSON.stringify(userState));
+        } finally {
+          window.__PANDA_APPLYING_BACKEND_SYNC__ = false;
+        }
+        persistWithdrawProfilePatch({ phone: val });
       }
     });
 
-    document.getElementById('inputRecipientTronAddress')?.addEventListener('change', (e) => {
+    inputAddress?.addEventListener('change', (e) => {
       const val = e.target.value.trim();
       if (val && val.startsWith('T') && val.length === 34) {
-        userState.defaultTronAddress = val;
-        localStorage.setItem(storageKey, JSON.stringify(userState));
+        window.__PANDA_APPLYING_BACKEND_SYNC__ = true;
+        try {
+          userState.defaultTronAddress = val;
+          userState.default_tron_address = val;
+          localStorage.setItem(storageKey, JSON.stringify(userState));
+        } finally {
+          window.__PANDA_APPLYING_BACKEND_SYNC__ = false;
+        }
+        persistWithdrawProfilePatch({ default_tron_address: val });
       }
     });
 
@@ -1908,21 +2002,21 @@
         return;
       }
 
-      const diamondsToWithdraw = parseFloat(inputDiamonds.value) || 0;
-      const recipientAddr = inputAddress.value.trim();
+      const diamondsToWithdraw = Math.floor(Number(inputDiamonds.value) || 0);
+      const recipientAddr = inputAddress ? inputAddress.value.trim() : '';
 
       if (diamondsToWithdraw < 1000) {
-        showToast('Mínimo de Retiro', 'El monto mínimo de retiro es el equivalente a 100 USDT (1,000 💎).');
+        showToast('Mínimo de Retiro', 'El monto mínimo de retiro es el equivalente a 100 USDT (1,000 💎).', 'error');
         return;
       }
 
       if (diamondsToWithdraw > userState.balance) {
-        showToast('Saldo Insuficiente', `Tu saldo actual es de ${userState.balance.toLocaleString('en-US')} 💎.`);
+        showToast('Saldo Insuficiente', `Tu saldo actual es de ${userState.balance.toLocaleString('en-US')} 💎.`, 'error');
         return;
       }
 
       if (!recipientAddr.startsWith('T') || recipientAddr.length < 30) {
-        showToast('Dirección Incorrecta', 'Por favor verifica tu dirección TRC-20 (debe empezar con T).');
+        showToast('Dirección Incorrecta', 'Por favor verifica tu dirección TRC-20 (debe empezar con T).', 'error');
         return;
       }
 
@@ -1943,18 +2037,24 @@
 
       // Notificar y validar primero con el backend Go
       let backendData = null;
+      const emailContact = (inputEmail && inputEmail.value) ? inputEmail.value.trim() : (userState.email || '');
+      const phoneContact = (inputPhone && inputPhone.value) ? inputPhone.value.trim() : (userState.phone || '');
       try {
-        const resp = await fetch(`${API_BASE}/wallet/retirar`, {
+        const resp = await fetchWithRetry(`${API_BASE}/wallet/retirar`, {
           method: 'POST',
           headers: window.pandaGetAuthHeaders ? window.pandaGetAuthHeaders() : { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             username: userState.username,
             diamantes: diamondsToWithdraw,
             tron_address: recipientAddr,
-            contact_info: `${inputEmail?.value || ''} | ${inputPhone?.value || ''}`
+            contact_info: `${emailContact} | ${phoneContact}`
           })
         });
         backendData = await resp.json().catch(() => null);
+        if (window.pandaHandleUnauthorizedResponse && window.pandaHandleUnauthorizedResponse(resp, backendData)) {
+          procModal.classList.remove('open');
+          return;
+        }
         if (!resp.ok || (backendData && (backendData.error || backendData.ok === false))) {
           procModal.classList.remove('open');
           showToast('Retiro No Permitido', (backendData && (backendData.message || backendData.error)) || 'No se pudo procesar tu retiro.', 'error');
@@ -1962,7 +2062,7 @@
         }
       } catch (_) {
         procModal.classList.remove('open');
-        showToast('Error de Conexión', 'No se pudo conectar con el servidor para registrar el retiro.', 'error');
+        showToast('Error de Conexión', 'No se pudo conectar con el servidor para registrar el retiro. Verifica tu conexión e inténtalo de nuevo.', 'error');
         return;
       }
 
@@ -2003,6 +2103,7 @@
             window.__PANDA_APPLYING_BACKEND_SYNC__ = false;
           }
           await syncBackendProfile();
+          loadUserWithdrawals();
 
           const randomHex = Array.from({length: 64}, () => Math.floor(Math.random() * 16).toString(16)).join('');
           const retiroTxId = backendData?.retiro_id || randomHex;
@@ -2035,12 +2136,14 @@
     });
 
     // Función auxiliar Toast
-    function showToast(title, msg) {
+    function showToast(title, msg, type) {
       const toast = document.getElementById('globalToast');
       if (!toast) return;
-      toast.innerHTML = `<strong>${title}:</strong> ${msg}`;
+      toast.style.borderColor = type === 'error' ? '#ef4444' : 'var(--accent-gold)';
+      const titleColor = type === 'error' ? '#f87171' : 'var(--accent-gold)';
+      toast.innerHTML = `<strong style="color:${titleColor};">${title}:</strong> ${msg}`;
       toast.classList.add('show');
-      setTimeout(() => toast.classList.remove('show'), 3500);
+      setTimeout(() => toast.classList.remove('show'), 4000);
     }
   </script>
 </body>
