@@ -3500,14 +3500,36 @@
         heroVipBarEl.style.width = pct + '%';
       }
 
-      // Estado del Bono Semanal (10% de lo gastado en la semana)
-      const weeklySpent = typeof userState.weeklySpent === 'number' ? userState.weeklySpent : 0;
-      const weeklyBonus = Math.floor(weeklySpent * 0.10);
+      // Estado del Bono Semanal (10% de lo gastado en la semana; habilitado tras la primera recarga)
+      const hasFirstDeposit = Boolean(userState.isLoggedIn && (userState.tiene_recarga_aprobada || userState.primer_deposito_realizado));
+      const weeklySpent = hasFirstDeposit && typeof userState.weeklySpent === 'number' ? userState.weeklySpent : 0;
+      const weeklyBonus = hasFirstDeposit ? Math.floor(weeklySpent * 0.10) : 0;
       const weeklySpentUsdt = (weeklySpent / DIAMOND_RATE).toFixed(2);
       const weeklyBonusUsdt = (weeklyBonus / DIAMOND_RATE).toFixed(2);
 
       const weeklyAccumTextEl = document.getElementById('weeklyBonusAccumulatedText');
       if (weeklyAccumTextEl) weeklyAccumTextEl.textContent = weeklyBonus.toLocaleString('en-US') + ' 💎';
+      const weeklyBonusPerkIconEl = document.getElementById('weeklyBonusPerkIcon');
+      const weeklyBonusDescEl = document.getElementById('weeklyBonusDesc');
+      const btnOpenWeeklyBonusEl = document.getElementById('btnOpenWeeklyBonus');
+
+      if (!hasFirstDeposit) {
+        if (weeklyBonusPerkIconEl) weeklyBonusPerkIconEl.textContent = '🔒';
+        if (weeklyBonusDescEl) weeklyBonusDescEl.textContent = 'Realiza tu primera recarga para activar el 10% de retorno semanal.';
+        if (btnOpenWeeklyBonusEl) {
+          btnOpenWeeklyBonusEl.textContent = '🔒 Recargar para Activar';
+          btnOpenWeeklyBonusEl.style.color = '#94a3b8';
+        }
+      } else {
+        if (weeklyBonusPerkIconEl) weeklyBonusPerkIconEl.textContent = '🎁';
+        if (weeklyBonusDescEl) {
+          weeklyBonusDescEl.innerHTML = `Recibes el 10% de todo lo que gastes en la semana. Acumulado: <strong id="weeklyBonusAccumulatedText">${weeklyBonus.toLocaleString('en-US')} 💎</strong>.`;
+        }
+        if (btnOpenWeeklyBonusEl) {
+          btnOpenWeeklyBonusEl.textContent = '🎁 Reclamar Bono';
+          btnOpenWeeklyBonusEl.style.color = '#ffb700';
+        }
+      }
 
       const wbSpentValEl = document.getElementById('wbSpentVal');
       const wbSpentUsdtEl = document.getElementById('wbSpentUsdt');
@@ -3523,9 +3545,24 @@
 
       if (modalBonusEl) modalBonusEl.textContent = weeklyBonus.toLocaleString('en-US') + ' 💎';
       const modalBonusUsdtEl = document.getElementById('modalBonusUsdtEquiv');
-      if (modalBonusUsdtEl) modalBonusUsdtEl.textContent = '≈ ' + weeklyBonusUsdt + ' USDT (10% de tu gasto semanal)';
+      if (modalBonusUsdtEl) {
+        modalBonusUsdtEl.textContent = hasFirstDeposit
+          ? '≈ ' + weeklyBonusUsdt + ' USDT (10% de tu gasto semanal)'
+          : '🔒 Se habilita automáticamente tras tu primera recarga';
+      }
 
-      if (userState.weeklyBonusClaimed) {
+      if (!hasFirstDeposit) {
+        if (wbClaimStatusEl) {
+          wbClaimStatusEl.style.color = '#ffb700';
+          wbClaimStatusEl.textContent = '🔒 Requiere Primera Recarga';
+        }
+        if (btnClaimWeeklyAction) {
+          btnClaimWeeklyAction.disabled = false;
+          btnClaimWeeklyAction.style.opacity = '1';
+          btnClaimWeeklyAction.style.cursor = 'pointer';
+          btnClaimWeeklyAction.textContent = '💎 REALIZAR PRIMERA RECARGA PARA ACTIVAR';
+        }
+      } else if (userState.weeklyBonusClaimed) {
         if (wbClaimStatusEl) {
           wbClaimStatusEl.style.color = '#8e9bb0';
           wbClaimStatusEl.textContent = '✓ Reclamado';
@@ -3548,6 +3585,9 @@
           btnClaimWeeklyAction.textContent = `🎁 RECLAMAR BONO SEMANAL (+${weeklyBonus.toLocaleString('en-US')} 💎)`;
         }
       }
+
+      try { if (typeof updateDailyChestStatus === 'function') updateDailyChestStatus(); } catch (_) {}
+      try { if (typeof updateRouletteStatus === 'function') updateRouletteStatus(); } catch (_) {}
       if (userState.avatarIcon) {
         document.querySelectorAll('.avatar-circle, .avatar-circle-lg').forEach(el => {
           el.textContent = userState.avatarIcon;
@@ -3917,12 +3957,30 @@
 
     const weeklyBonusModal = document.getElementById('weeklyBonusModal');
 
+    function userHasFirstRecharge() {
+      return Boolean(userState && userState.isLoggedIn && (userState.tiene_recarga_aprobada || userState.primer_deposito_realizado));
+    }
+
+    function promptFirstRechargeForBenefit(benefitLabel) {
+      showToast('Requiere Primera Recarga', `${benefitLabel} se habilita automáticamente después de realizar tu primera recarga.`, 'error');
+      depositModal?.classList.add('open');
+    }
+
     document.getElementById('optBonuses')?.addEventListener('click', () => {
       userWrapper?.classList.remove('open');
       weeklyBonusModal?.classList.add('open');
     });
 
     document.getElementById('btnOpenWeeklyBonus')?.addEventListener('click', () => {
+      if (!userState.isLoggedIn || (window.pandaHasValidSession && !window.pandaHasValidSession())) {
+        loginModal?.classList.add('open');
+        showToast('Inicia Sesión', 'Debes iniciar sesión primero.', 'error');
+        return;
+      }
+      if (!userHasFirstRecharge()) {
+        promptFirstRechargeForBenefit('El Bono Semanal (10%)');
+        return;
+      }
       weeklyBonusModal?.classList.add('open');
     });
 
@@ -3938,6 +3996,11 @@
         showToast('Inicia Sesión', 'Debes iniciar sesión para reclamar tu bono semanal.', 'error');
         return;
       }
+      if (!userHasFirstRecharge()) {
+        weeklyBonusModal?.classList.remove('open');
+        promptFirstRechargeForBenefit('El Bono Semanal (10%)');
+        return;
+      }
       try {
         const res = await fetch(`${API_BASE}/user/bono-semanal`, {
           method: 'POST',
@@ -3946,6 +4009,11 @@
         });
         const data = await res.json().catch(() => null);
         if (window.pandaHandleUnauthorizedResponse && window.pandaHandleUnauthorizedResponse(res, data)) return;
+        if (res.status === 403 && data && (data.requiere_recarga || data.error === 'REQUIERE_PRIMERA_RECARGA')) {
+          weeklyBonusModal?.classList.remove('open');
+          promptFirstRechargeForBenefit('El Bono Semanal (10%)');
+          return;
+        }
         if (!res.ok || !data || !data.ok) {
           showToast('Bono Semanal', (data && (data.error || data.message)) || 'Aún no tienes bono acumulado disponible para reclamar.', 'error');
           return;
@@ -4956,6 +5024,15 @@
 
     function updateDailyChestStatus() {
       if (!btnClaimDaily) return;
+      if (!userHasFirstRecharge()) {
+        btnClaimDaily.disabled = false;
+        btnClaimDaily.textContent = '🔒 Recargar para Activar';
+        btnClaimDaily.style.color = '#94a3b8';
+        btnClaimDaily.style.cursor = 'pointer';
+        if (dailyChestDesc) dailyChestDesc.textContent = 'Realiza tu primera recarga para habilitar el Cofre Diario.';
+        if (dailyChestIcon) dailyChestIcon.textContent = '🔒';
+        return;
+      }
       const lastOpenedStr = userState.ultimo_cofre_abierto_at || userState.lastDailyChestAt;
       if (!lastOpenedStr) {
         btnClaimDaily.disabled = false;
@@ -4997,6 +5074,10 @@
         showToast('Inicia Sesión', 'Debes iniciar sesión para abrir tu cofre diario.', 'error');
         return;
       }
+      if (!userHasFirstRecharge()) {
+        promptFirstRechargeForBenefit('El Cofre Diario');
+        return;
+      }
       const lastOpenedStr = userState.ultimo_cofre_abierto_at || userState.lastDailyChestAt;
       if (lastOpenedStr && (Date.now() - new Date(lastOpenedStr).getTime()) < COOLDOWN_24H_MS) {
         const rem = COOLDOWN_24H_MS - (Date.now() - new Date(lastOpenedStr).getTime());
@@ -5026,6 +5107,11 @@
         const data = await res.json().catch(() => null);
         if (window.pandaHandleUnauthorizedResponse && window.pandaHandleUnauthorizedResponse(res, data)) {
           dailyChestModal?.classList.remove('open');
+          return;
+        }
+        if (res.status === 403 && data && (data.requiere_recarga || data.error === 'REQUIERE_PRIMERA_RECARGA')) {
+          dailyChestModal?.classList.remove('open');
+          promptFirstRechargeForBenefit('El Cofre Diario');
           return;
         }
         if (!res.ok || !data || data.success === false) {
@@ -5212,6 +5298,15 @@
 
     function updateRouletteStatus() {
       if (!btnOpenRoulette) return;
+      if (!userHasFirstRecharge()) {
+        btnOpenRoulette.disabled = false;
+        btnOpenRoulette.textContent = '🔒 Recargar para Activar';
+        btnOpenRoulette.style.color = '#94a3b8';
+        btnOpenRoulette.style.cursor = 'pointer';
+        if (roulettePerkDesc) roulettePerkDesc.textContent = 'Realiza tu primera recarga para habilitar la Ruleta.';
+        if (roulettePerkIcon) roulettePerkIcon.textContent = '🔒';
+        return;
+      }
       const lastSpinStr = userState.ultima_ruleta_girada_at || userState.lastRouletteSpinAt;
       if (!lastSpinStr) {
         btnOpenRoulette.disabled = false;
@@ -5252,6 +5347,10 @@
         showToast('Inicia Sesión', 'Debes iniciar sesión para girar la Ruleta de la Suerte.', 'error');
         return;
       }
+      if (!userHasFirstRecharge()) {
+        promptFirstRechargeForBenefit('La Ruleta de la Suerte');
+        return;
+      }
       const lastSpinStr = userState.ultima_ruleta_girada_at || userState.lastRouletteSpinAt;
       if (lastSpinStr && (Date.now() - new Date(lastSpinStr).getTime()) < COOLDOWN_24H_MS) {
         const rem = COOLDOWN_24H_MS - (Date.now() - new Date(lastSpinStr).getTime());
@@ -5278,6 +5377,11 @@
         showToast('Inicia Sesión', 'Debes iniciar sesión para girar la Ruleta de la Suerte.', 'error');
         return;
       }
+      if (!userHasFirstRecharge()) {
+        rouletteModal?.classList.remove('open');
+        promptFirstRechargeForBenefit('La Ruleta de la Suerte');
+        return;
+      }
       isSpinningRoulette = true;
       btnSpinRouletteNow.disabled = true;
       btnSpinRouletteNow.textContent = '⏳ VALIDANDO...';
@@ -5293,6 +5397,12 @@
         if (window.pandaHandleUnauthorizedResponse && window.pandaHandleUnauthorizedResponse(res, data)) {
           isSpinningRoulette = false;
           rouletteModal?.classList.remove('open');
+          return;
+        }
+        if (res.status === 403 && data && (data.requiere_recarga || data.error === 'REQUIERE_PRIMERA_RECARGA')) {
+          isSpinningRoulette = false;
+          rouletteModal?.classList.remove('open');
+          promptFirstRechargeForBenefit('La Ruleta de la Suerte');
           return;
         }
         if (!res.ok || !data || data.success === false) {

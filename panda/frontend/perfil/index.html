@@ -1044,11 +1044,16 @@
 
       document.getElementById('sidebarRealBalance').textContent = diamondsStr;
       document.getElementById('sidebarUsdtEquiv').textContent = `≈ ${usdtEquiv} USDT`;
-      const weeklySpent = typeof userState.weeklySpent === 'number' ? userState.weeklySpent : 0;
-      const weeklyBonus = Math.floor(weeklySpent * 0.10);
+      const hasFirstDep = Boolean(userState.tiene_recarga_aprobada || userState.primer_deposito_realizado);
+      const weeklySpent = hasFirstDep && typeof userState.weeklySpent === 'number' ? userState.weeklySpent : 0;
+      const weeklyBonus = hasFirstDep ? Math.floor(weeklySpent * 0.10) : 0;
       document.getElementById('sidebarBonusBalance').textContent = `${weeklyBonus.toLocaleString('en-US')} 💎`;
       const spentInfoEl = document.getElementById('sidebarWeeklySpentInfo');
-      if (spentInfoEl) spentInfoEl.textContent = `Gasto: ${weeklySpent.toLocaleString('en-US')} 💎`;
+      if (spentInfoEl) {
+        spentInfoEl.textContent = hasFirstDep
+          ? `Gasto: ${weeklySpent.toLocaleString('en-US')} 💎`
+          : '🔒 Se activa en tu 1ra recarga';
+      }
       if (document.getElementById('sidebarFreeSpins')) document.getElementById('sidebarFreeSpins').textContent = `${userState.freeSpins || 0} Giros Gratis`;
 
       // Estado de verificación

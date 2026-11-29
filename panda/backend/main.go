@@ -298,6 +298,108 @@ func initDatabase() {
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_audit_user_created ON balance_audit_logs(user_id, created_at DESC)`,
 		`CREATE INDEX IF NOT EXISTS idx_audit_created ON balance_audit_logs(created_at DESC)`,
+		`CREATE OR REPLACE FUNCTION public.reclamar_cofre_diario(p_user_id uuid)
+		 RETURNS json
+		 LANGUAGE plpgsql
+		AS $function$
+		DECLARE
+		    v_ultimo_cofre TIMESTAMPTZ;
+		    v_tiene_recarga BOOLEAN := FALSE;
+		    v_rand NUMERIC;
+		    v_tipo VARCHAR(20);
+		    v_cantidad INT;
+		    v_usdt NUMERIC(10, 2) := 0.00;
+		    v_etiqueta VARCHAR(60);
+		    v_prob NUMERIC(5, 2);
+		BEGIN
+		    SELECT ultimo_cofre_abierto_at,
+		           (
+		               COALESCE(primer_deposito_realizado, FALSE) = TRUE
+		               OR EXISTS (
+		                   SELECT 1 FROM depositos d
+		                   WHERE (d.user_id = users.id OR LOWER(TRIM(d.username)) = LOWER(TRIM(users.username)))
+		                     AND d.estado IN ('APROBADA', 'APROBADO', 'COMPLETADO')
+		                     AND COALESCE(d.tipo, 'RECARGA') = 'RECARGA'
+		               )
+		           )
+		    INTO v_ultimo_cofre, v_tiene_recarga
+		    FROM users
+		    WHERE id = p_user_id
+		    FOR UPDATE;
+
+		    IF NOT FOUND THEN
+		        RETURN json_build_object('success', false, 'error', 'Usuario no encontrado');
+		    END IF;
+
+		    IF NOT COALESCE(v_tiene_recarga, FALSE) THEN
+		        RETURN json_build_object(
+		            'success', false,
+		            'error', 'REQUIERE_PRIMERA_RECARGA',
+		            'requiere_recarga', true,
+		            'message', 'El Cofre Diario se habilita automáticamente después de realizar tu primera recarga.'
+		        );
+		    END IF;
+
+		    IF v_ultimo_cofre IS NOT NULL AND (NOW() - v_ultimo_cofre) < INTERVAL '24 hours' THEN
+		        RETURN json_build_object(
+		            'success', false,
+		            'error', 'COOLDOWN_ACTIVO',
+		            'message', 'Debes esperar 24 horas desde tu último cofre para abrir uno nuevo.',
+		            'ultimo_cofre_abierto_at', v_ultimo_cofre,
+		            'proximo_cofre_disponible_at', v_ultimo_cofre + INTERVAL '24 hours',
+		            'segundos_restantes', EXTRACT(EPOCH FROM ((v_ultimo_cofre + INTERVAL '24 hours') - NOW()))::INT
+		        );
+		    END IF;
+
+		    v_rand := (random() * 100.0)::NUMERIC(5, 2);
+
+		    IF v_rand < 48.00 THEN
+		        v_tipo := 'XP'; v_cantidad := 100; v_usdt := 0.00; v_etiqueta := '+100 XP VIP'; v_prob := 48.00;
+		    ELSIF v_rand < 80.00 THEN
+		        v_tipo := 'DIAMANTES'; v_cantidad := 50; v_usdt := 5.00; v_etiqueta := '+50 💎 (5 USDT)'; v_prob := 32.00;
+		    ELSIF v_rand < 91.00 THEN
+		        v_tipo := 'XP'; v_cantidad := 200; v_usdt := 0.00; v_etiqueta := '+200 XP VIP'; v_prob := 11.00;
+		    ELSIF v_rand < 96.50 THEN
+		        v_tipo := 'XP'; v_cantidad := 500; v_usdt := 0.00; v_etiqueta := '+500 XP VIP'; v_prob := 5.50;
+		    ELSIF v_rand < 99.20 THEN
+		        v_tipo := 'DIAMANTES'; v_cantidad := 100; v_usdt := 10.00; v_etiqueta := '+100 💎 (10 USDT)'; v_prob := 2.70;
+		    ELSE
+		        v_tipo := 'DIAMANTES'; v_cantidad := 200; v_usdt := 20.00; v_etiqueta := '+200 💎 (20 USDT)'; v_prob := 0.80;
+		    END IF;
+
+		    IF v_tipo = 'XP' THEN
+		        UPDATE users
+		        SET vip_xp = vip_xp + v_cantidad,
+		            ultimo_cofre_abierto_at = NOW(),
+		            updated_at = NOW()
+		        WHERE id = p_user_id;
+		    ELSE
+		        UPDATE users
+		        SET ultimo_cofre_abierto_at = NOW(),
+		            updated_at = NOW()
+		        WHERE id = p_user_id;
+
+		        UPDATE wallets
+		        SET balance_diamantes = balance_diamantes + v_cantidad,
+		            updated_at = NOW()
+		        WHERE user_id = p_user_id;
+		    END IF;
+
+		    INSERT INTO cofres_diarios_historial (user_id, tipo_beneficio, cantidad_otorgada, equivalente_usdt, etiqueta_premio, probabilidad_porcentaje)
+		    VALUES (p_user_id, v_tipo, v_cantidad, v_usdt, v_etiqueta, v_prob);
+
+		    RETURN json_build_object(
+		        'success', true,
+		        'tipo', v_tipo,
+		        'cantidad', v_cantidad,
+		        'equivalente_usdt', v_usdt,
+		        'etiqueta', v_etiqueta,
+		        'probabilidad', v_prob,
+		        'ultimo_cofre_abierto_at', NOW(),
+		        'proximo_cofre_disponible_at', NOW() + INTERVAL '24 hours'
+		    );
+		END;
+		$function$`,
 	}
 	for _, m := range migrations {
 		_ = neon.Exec(m)
@@ -804,6 +906,42 @@ func computeVipUpgrades(currentLevel string, xp int64) (string, int64) {
 	return level, totalBonus
 }
 
+func hasApprovedRechargeNeon(userID, username string) bool {
+	if neon == nil {
+		return false
+	}
+	row, err := neon.QueryRow(`
+		SELECT (
+			COALESCE(u.primer_deposito_realizado, false) = TRUE
+			OR EXISTS (
+				SELECT 1 FROM depositos d
+				WHERE (d.user_id = u.id OR LOWER(TRIM(d.username)) = LOWER(TRIM(u.username)))
+				  AND d.estado IN ('APROBADA', 'APROBADO', 'COMPLETADO')
+				  AND COALESCE(d.tipo, 'RECARGA') = 'RECARGA'
+			)
+		) as has_dep
+		FROM users u
+		WHERE ($1::text != '' AND u.id::text = $1)
+		   OR ($2::text != '' AND LOWER(TRIM(u.username)) = LOWER(TRIM($2)))
+		ORDER BY ($1::text != '' AND u.id::text = $1) DESC
+		LIMIT 1
+	`, strings.TrimSpace(userID), strings.TrimSpace(username))
+	if err != nil || row == nil {
+		return false
+	}
+	if v, ok := row["has_dep"].(bool); ok {
+		return v
+	}
+	return strings.EqualFold(strings.TrimSpace(fmt.Sprintf("%v", row["has_dep"])), "true")
+}
+
+func hasApprovedRechargeMem(user *User) bool {
+	if user == nil {
+		return false
+	}
+	return user.PrimerDepositoRealizado || user.TieneRecargaAprobada
+}
+
 func applyVipProgressionNeon(userID, username, ip string) (string, int64) {
 	if neon == nil || strings.TrimSpace(userID) == "" {
 		return "Panda Bronce", 0
@@ -819,6 +957,9 @@ func applyVipProgressionNeon(userID, username, ip string) (string, int64) {
 		return "Panda Bronce", 0
 	}
 	curLevel := fmt.Sprintf("%v", row["vip_level"])
+	if !hasApprovedRechargeNeon(userID, username) {
+		return curLevel, 0
+	}
 	xp := parseNumber(row["vip_xp"])
 	bal := parseNumber(row["balance_diamantes"])
 	nextLevel, bonus := computeVipUpgrades(curLevel, xp)
@@ -839,7 +980,7 @@ func applyVipProgressionNeon(userID, username, ip string) (string, int64) {
 }
 
 func applyVipProgressionMem(user *User, ip string) int64 {
-	if user == nil {
+	if user == nil || !hasApprovedRechargeMem(user) {
 		return 0
 	}
 	nextLevel, bonus := computeVipUpgrades(user.VIPLevel, int64(user.VIPXP))
@@ -1858,6 +1999,10 @@ func handleSyncBalance(w http.ResponseWriter, r *http.Request) {
 
 		if delta < 0 {
 			bet := -delta
+			var weeklyAdd int64 = 0
+			if hasApprovedRechargeNeon(userID, canonicalUser) {
+				weeklyAdd = bet
+			}
 			err = neon.Exec(`
 				UPDATE wallets
 				SET balance_diamantes = $2,
@@ -1865,10 +2010,10 @@ func handleSyncBalance(w http.ResponseWriter, r *http.Request) {
 				    last_bet_amount = $3,
 				    last_bet_at = NOW(),
 				    total_jugado_diamantes = COALESCE(total_jugado_diamantes, 0) + $3,
-				    weekly_wagered_diamantes = COALESCE(weekly_wagered_diamantes, 0) + $3,
+				    weekly_wagered_diamantes = COALESCE(weekly_wagered_diamantes, 0) + $5,
 				    updated_at = NOW()
 				WHERE user_id = $1::uuid
-			`, userID, balDiamantes, bet, MaxActiveBetPool)
+			`, userID, balDiamantes, bet, MaxActiveBetPool, weeklyAdd)
 			if err != nil {
 				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Error actualizando billetera en Neon: " + err.Error()})
 				return
@@ -2018,7 +2163,9 @@ func handleSyncBalance(w http.ResponseWriter, r *http.Request) {
 		}
 		user.LastBetAmount = bet
 		user.LastBetAt = &now
-		user.WeeklyWageredDiamantes += bet
+		if hasApprovedRechargeMem(user) {
+			user.WeeklyWageredDiamantes += bet
+		}
 
 		maxXPDelta := int(bet / 10)
 		if maxXPDelta < 1 {
@@ -2915,6 +3062,15 @@ func handleDailyChest(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		userID := fmt.Sprintf("%v", userRow["id"])
+		if !hasApprovedRechargeNeon(userID, targetUser) {
+			writeJSON(w, http.StatusForbidden, map[string]any{
+				"success":          false,
+				"error":            "REQUIERE_PRIMERA_RECARGA",
+				"requiere_recarga": true,
+				"message":          "El Cofre Diario se habilita automáticamente después de realizar tu primera recarga.",
+			})
+			return
+		}
 		balBefore := parseNumber(userRow["balance_diamantes"])
 
 		resRow, err := neon.QueryRow(`SELECT reclamar_cofre_diario($1::uuid) as res`, userID)
@@ -2925,6 +3081,10 @@ func handleDailyChest(w http.ResponseWriter, r *http.Request) {
 
 		if resMap, ok := resRow["res"].(map[string]any); ok {
 			if succ, _ := resMap["success"].(bool); !succ {
+				if fmt.Sprintf("%v", resMap["error"]) == "REQUIERE_PRIMERA_RECARGA" {
+					writeJSON(w, http.StatusForbidden, resMap)
+					return
+				}
 				writeJSON(w, http.StatusTooManyRequests, resMap)
 				return
 			}
@@ -2962,6 +3122,15 @@ func handleDailyChest(w http.ResponseWriter, r *http.Request) {
 	user, exists := store.users[key]
 	if !exists {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "Usuario no encontrado"})
+		return
+	}
+	if !hasApprovedRechargeMem(user) {
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"success":          false,
+			"error":            "REQUIERE_PRIMERA_RECARGA",
+			"requiere_recarga": true,
+			"message":          "El Cofre Diario se habilita automáticamente después de realizar tu primera recarga.",
+		})
 		return
 	}
 
@@ -3112,6 +3281,15 @@ func handleRouletteSpin(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		userID := fmt.Sprintf("%v", userRow["id"])
+		if !hasApprovedRechargeNeon(userID, targetUser) {
+			writeJSON(w, http.StatusForbidden, map[string]any{
+				"success":          false,
+				"error":            "REQUIERE_PRIMERA_RECARGA",
+				"requiere_recarga": true,
+				"message":          "La Ruleta de la Suerte se habilita automáticamente después de realizar tu primera recarga.",
+			})
+			return
+		}
 		balBefore := parseNumber(userRow["balance_diamantes"])
 
 		// Bloqueo atómico de cooldown de 24 horas en Postgres
@@ -3204,6 +3382,15 @@ func handleRouletteSpin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "Usuario no encontrado"})
 		return
 	}
+	if !hasApprovedRechargeMem(user) {
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"success":          false,
+			"error":            "REQUIERE_PRIMERA_RECARGA",
+			"requiere_recarga": true,
+			"message":          "La Ruleta de la Suerte se habilita automáticamente después de realizar tu primera recarga.",
+		})
+		return
+	}
 	now := time.Now()
 	if user.UltimaRuletaGiradaAt != nil && now.Sub(*user.UltimaRuletaGiradaAt) < 24*time.Hour {
 		rem := 24*time.Hour - now.Sub(*user.UltimaRuletaGiradaAt)
@@ -3287,6 +3474,15 @@ func handleClaimWeeklyBonus(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		userID := fmt.Sprintf("%v", row["id"])
+		if !hasApprovedRechargeNeon(userID, targetUser) {
+			writeJSON(w, http.StatusForbidden, map[string]any{
+				"ok":               false,
+				"error":            "REQUIERE_PRIMERA_RECARGA",
+				"requiere_recarga": true,
+				"message":          "El Bono Semanal (10%) se habilita automáticamente después de realizar tu primera recarga.",
+			})
+			return
+		}
 		lastClaim := parseNeonTime(row["ultimo_bono_semanal_at"])
 		if lastClaim != nil && time.Since(*lastClaim) < 7*24*time.Hour {
 			writeJSON(w, http.StatusTooManyRequests, map[string]any{
@@ -3345,6 +3541,15 @@ func handleClaimWeeklyBonus(w http.ResponseWriter, r *http.Request) {
 	user, exists := store.users[key]
 	if !exists {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "Usuario no encontrado"})
+		return
+	}
+	if !hasApprovedRechargeMem(user) {
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"ok":               false,
+			"error":            "REQUIERE_PRIMERA_RECARGA",
+			"requiere_recarga": true,
+			"message":          "El Bono Semanal (10%) se habilita automáticamente después de realizar tu primera recarga.",
+		})
 		return
 	}
 	now := time.Now()
